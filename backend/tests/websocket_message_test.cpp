@@ -59,6 +59,20 @@ int main()
         expect(!elevsafe::isSnapshot(invalid.dump()), "separate alert field accepted");
         json["passengers"][0].erase("label");
         expect(elevsafe::isSnapshot(json.dump()), "label must be optional");
+        const auto withLost = [&](const Json& fields) {
+            auto copy = Json::parse(elevsafe::mockSnapshot()); // Preserve the existing optional label.
+            copy["passengers"][0].update(fields);
+            return copy.dump();
+        };
+        for (const auto alpha : {0.0, 0.58, 1.0})
+            expect(elevsafe::isSnapshot(withLost({{"lost",true},{"display_alpha",alpha}})), "valid LOST rejected");
+        for (const auto& fields : Json::array({
+            Json{{"lost",true}}, Json{{"display_alpha",0.5}}, Json{{"lost",false},{"display_alpha",0.5}},
+            Json{{"lost",1},{"display_alpha",0.5}}, Json{{"lost",true},{"display_alpha","0.5"}},
+            Json{{"lost",true},{"display_alpha",nullptr}}, Json{{"lost",true},{"display_alpha",-0.1}},
+            Json{{"lost",true},{"display_alpha",1.1}}, Json{{"lost",true},{"display_alpha",0.5},{"extra",1}}
+        }))
+            expect(!elevsafe::isSnapshot(withLost(fields)), "invalid LOST accepted");
         json["passengers"][0]["x"] = "NaN";
         expect(!elevsafe::isSnapshot(json.dump()), "non-numeric coordinate accepted");
         json["passengers"][0]["x"] = nullptr;

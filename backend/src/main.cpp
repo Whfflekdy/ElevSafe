@@ -77,6 +77,7 @@ namespace
                      "       [--websocket] [--ws-bind IP] [--ws-port PORT]\n"
                      "       [--ws-remote-control] (loopback, software door mode, CONTROL_LOCAL_TOKEN)\n"
                      "       [--ws-periodic-snapshot] (Radar TCP, --signal-config --websocket)\n"
+                     "       [--lost-display] (Radar TCP, --signal-config --websocket)\n"
                      "       elevsafe_backend --ws-mock [--ws-bind IP] [--ws-port PORT] [--ws-duration SECONDS] [--ws-door-sim [--ws-door-scenario NAME]]\n"
                      "       --mock-websocket is an alias for --ws-mock\n";
     }
@@ -300,6 +301,7 @@ int main(int argc, char** argv)
     std::size_t profileLimit = 10000, profileWarmup = 5;
     bool websocketEnabled = false;
     bool periodicSnapshot = false;
+    bool includeLost = false;
     bool remoteControl = false;
     bool mockMode = false;
     bool doorSim = false;
@@ -322,6 +324,13 @@ int main(int argc, char** argv)
         {
             if (remoteControl) { std::cerr << "Duplicate --ws-remote-control\n"; return 2; }
             remoteControl = true; ++argument; continue;
+        }
+        if (option == "--lost-display")
+        {
+            if (includeLost) { std::cerr << "Duplicate --lost-display\n"; return 2; }
+            includeLost = true;
+            ++argument;
+            continue;
         }
         if (option == "--ws-periodic-snapshot")
         {
@@ -527,6 +536,11 @@ int main(int argc, char** argv)
         std::cerr << "--ws-periodic-snapshot requires Radar TCP, --signal-config and --websocket; incompatible with Mock and benchmark.\n";
         return 2;
     }
+    if (includeLost && (mockMode || benchmarkMode || !signalConfigPath || !websocketEnabled))
+    {
+        std::cerr << "--lost-display requires Radar TCP, --signal-config and --websocket; incompatible with Mock and benchmark.\n";
+        return 2;
+    }
     if (emulatorAutoCycle && !emulatorDoorSim)
     {
         std::cerr << "--emulator-auto-cycle requires --emulator-door-sim\n";
@@ -715,9 +729,9 @@ int main(int argc, char** argv)
 
             std::unique_ptr<elevsafe::TrackingDemo> tracking;
             if (websocket && signal && !benchmarkMode)
-                tracking = std::make_unique<elevsafe::TrackingDemo>();
+                tracking = std::make_unique<elevsafe::TrackingDemo>(includeLost);
             std::unique_ptr<elevsafe::PeriodicRadarPublisher> periodic;
-            if (periodicSnapshot) periodic = std::make_unique<elevsafe::PeriodicRadarPublisher>(*websocket);
+            if (periodicSnapshot) periodic = std::make_unique<elevsafe::PeriodicRadarPublisher>(*websocket, includeLost);
             std::size_t snapshotsPublished = 0;
             // All simulation and Radar observation state belongs to the receive thread.
             elevsafe::DoorSimulation virtualDoor;
@@ -778,7 +792,8 @@ int main(int argc, char** argv)
                     && lastPublishedState == virtualDoor.state()) return;
                 const auto snapshot = elevsafe::trackingSnapshot(*radarTimestamp, radarTracks,
                     std::chrono::system_clock::now(), Door::name(virtualDoor.state()),
-                    pendingDoorCommand ? std::optional{Door::name(*pendingDoorCommand)} : std::nullopt);
+                    pendingDoorCommand ? std::optional{Door::name(*pendingDoorCommand)} : std::nullopt,
+                    includeLost);
                 if (!websocket->publishSnapshot(snapshot)) throw std::runtime_error("emulator door snapshot publish failed");
                 ++snapshotsPublished;
                 lastPublish = now;

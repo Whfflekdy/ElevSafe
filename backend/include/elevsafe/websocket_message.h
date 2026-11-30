@@ -7,6 +7,7 @@
 
 namespace elevsafe
 {
+    bool isDisplayAlpha(double value);
     bool isSnapshot(std::string_view text);
     std::optional<std::string> parseDoorRequest(std::string_view text);
     // Strictly one null field. Caller must explicitly opt into no-op compatibility.

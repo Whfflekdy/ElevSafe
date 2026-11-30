@@ -171,6 +171,23 @@ test('configuration and payload validation preserve v7 bytes', () => {
   assert.throws(() => createRelay({ key: '', port: 0 }));
   const text = snapshot(9007199254740991).replace('9007199254740991', '9007199254740993');
   assert.equal(snapshotText(Buffer.from(text), false, 65536), text);
+  const withLost = fields => {
+    const value = JSON.parse(snapshot());
+    value.passengers.push({ ...value.passengers[0], id: 2, ...fields });
+    return JSON.stringify(value, null, 2);
+  };
+  for (const display_alpha of [0, 0.58, 1]) {
+    const wire = withLost({ lost: true, display_alpha });
+    assert.equal(snapshotText(Buffer.from(wire), false, 65536), wire);
+  }
+  for (const fields of [
+    { lost: true }, { display_alpha: 0.5 }, { lost: false, display_alpha: 0.5 },
+    { lost: 1, display_alpha: 0.5 }, { lost: true, display_alpha: '0.5' },
+    { lost: true, display_alpha: null }, { lost: true, display_alpha: -0.1 },
+    { lost: true, display_alpha: 1.1 }, { lost: true, display_alpha: 0.5, extra: 1 }
+  ]) assert.throws(() => snapshotText(Buffer.from(withLost(fields)), false, 65536));
+  const overflowAlpha = withLost({ lost: true, display_alpha: 1 }).replace('"display_alpha": 1', '"display_alpha": 1e400');
+  assert.throws(() => snapshotText(Buffer.from(overflowAlpha), false, 65536));
   // Match Backend isSnapshot's existing v7 fields; preserve original text.
   for (const door of ['UNKNOWN', 'OPEN', 'CLOSED', 'OPENING', 'CLOSING']) {
     for (const command of [null, 'OPEN', 'HOLD', 'CLOSE']) {
@@ -300,6 +317,16 @@ test('Fake Backend -> Bridge -> Relay, restart recovery and shutdown timers', { 
   const v = await connect(t, `ws://127.0.0.1:${relayPort}/radar`, { headers: proxyHeaders });
   for (const c of fake.clients) c.send(snapshot(50));
   await until(() => v.messages.length === 1, 'end-to-end');
+  assert.equal(v.messages[0], snapshot(50));
+  const viewer = await connect(t, `ws://127.0.0.1:${relayPort}/radar`, { headers: proxyHeaders });
+  await until(() => viewer.messages.length === 1, 'cached legacy snapshot');
+  const payload = JSON.parse(snapshot(75));
+  Object.assign(payload.passengers[0], { lost: true, display_alpha: 0.58 });
+  const displayed = JSON.stringify(payload, null, 2);
+  for (const c of fake.clients) c.send(displayed);
+  await until(() => v.messages.length === 2 && viewer.messages.length === 2, 'end-to-end LOST');
+  assert.equal(v.messages[1], displayed);
+  assert.equal(viewer.messages[1], displayed);
   v.send('{"door_command":"CLOSE"}');
   await until(() => relay.stats.ignoredCommands === 1, 'ignored command'); assert.equal(fakeCommands, 0);
   await relay.stop();
