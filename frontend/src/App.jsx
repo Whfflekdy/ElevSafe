@@ -346,12 +346,24 @@ function App() {
         const hasValidLabel =
           !('label' in p) || p.label === undefined || typeof p.label === 'string';
 
+        // [추가] 선택적 lost: 없거나 undefined면 통과, 있으면 boolean이어야 함
+        const hasValidLost =
+          !('lost' in p) || p.lost === undefined || typeof p.lost === 'boolean';
+
+        // [추가] 선택적 display_alpha: 없거나 undefined면 통과, 있으면 유한한 number여야 함
+        const hasValidDisplayAlpha =
+          !('display_alpha' in p) ||
+          p.display_alpha === undefined ||
+          (typeof p.display_alpha === 'number' && Number.isFinite(p.display_alpha));
+
         return (
           hasValidId &&
           hasValidCoords &&
           hasValidState &&
           hasValidSafetyState &&
-          hasValidLabel
+          hasValidLabel &&
+          hasValidLost &&
+          hasValidDisplayAlpha
         );
       });
 
@@ -535,8 +547,10 @@ function App() {
     return 'normal';
   };
 
+  const activePassengerCount = passengers.filter(p => !p.lost).length;
+
   const isDangerActive = passengers.some(
-    p => p.safety_state === 'IMMOBILE' && p.state !== 'OUTSIDE'
+    p => !p.lost && p.safety_state === 'IMMOBILE' && p.state !== 'OUTSIDE'
   );
 
   useEffect(() => {
@@ -629,7 +643,10 @@ function App() {
                 {/* 1. 상단: ID 및 이름 */}
                 <div className="info-header">
                   <span className="id-badge">ID #{selectedPassenger.id}</span>
-                  <strong>{selectedPassenger.label || `Passenger #${selectedPassenger.id}`}</strong>
+                  <strong>
+                    {selectedPassenger.label || `Passenger #${selectedPassenger.id}`}
+                    {selectedPassenger.lost && ' (위치 예측 중)'}
+                  </strong>
                 </div>
 
                 {/* 2. 중단: 남은 세로 공간을 채우는 대형 상태 표시창 */}
@@ -663,7 +680,7 @@ function App() {
         </div>
 
         <div className="visualization-section">
-          <h2>엘리베이터 및 승강장 2D 평면도 (1cm = {SCALE}px Scale)</h2>
+          <h2>엘리베이터 및 승강장 2D 평면도 (1cm = {SCALE}px Scale) — 감지 인원: {activePassengerCount}명</h2>
           
           <div className="canvas-container">
             {/* 데이터 끊김일 때 오버레이 표시 */}
@@ -694,18 +711,27 @@ function App() {
                 const topPos = (CONFIG_CM.ELEV_DEPTH - y_cm + (CONFIG_CM.DOOR_THICKNESS / 2)) * SCALE;
                 const isSelected = selectedDot === p.id ? 'selected-glow' : '';
 
+                // LOST 클래스 및 투명도(0~1 보정, 기본값 1) 계산
+                const isLostClass = p.lost ? 'is-lost' : '';
+                const displayAlpha = typeof p.display_alpha === 'number'
+                  ? Math.min(1, Math.max(0, p.display_alpha))
+                  : 1;
+
                 return (
                 <div 
                   key={p.id} 
-                  className={`passenger-dot ${theme} ${isSelected}`}
-                  style={{ left: leftPos, top: topPos }}
+                  className={`passenger-dot ${theme} ${isSelected} ${isLostClass}`}
+                  style={{ left: leftPos, top: topPos, opacity: displayAlpha }}
                   onClick={(e) => {
                     e.stopPropagation();
                     setSelectedDot(p.id);
                   }}
                 >
 
-                  <div className="dot-core"></div>
+                  <div
+                    className="dot-core"
+                    style={p.lost ? { border: '1.5px dashed rgba(255, 255, 255, 0.9)' } : undefined}
+                  ></div>
                 </div>
               );
             })}
