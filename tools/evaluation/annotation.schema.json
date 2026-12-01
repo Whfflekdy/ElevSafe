@@ -1,0 +1,461 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "scenario_id",
+    "source_session_id",
+    "source_type",
+    "pcr",
+    "config",
+    "background",
+    "annotation_level",
+    "review_status",
+    "sources",
+    "expected",
+    "forbidden",
+    "negative_windows",
+    "evaluable",
+    "reason"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "scenario_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_type": {
+      "enum": [
+        "real_raw",
+        "real_processed",
+        "augmented"
+      ]
+    },
+    "pcr": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "session_id"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "session_id": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "config": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/asset"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "background": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/asset"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "annotation_level": {
+      "enum": [
+        "scenario",
+        "event"
+      ]
+    },
+    "review_status": {
+      "enum": [
+        "unreviewed",
+        "reviewed",
+        "rejected"
+      ]
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "expected": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/event"
+      }
+    },
+    "forbidden": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "FALL",
+          "IMMOBILE"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "negative_windows": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/negative"
+      }
+    },
+    "evaluable": {
+      "type": "boolean"
+    },
+    "reason": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "person_scope": {
+      "enum": [
+        "single",
+        "multiple",
+        "unknown"
+      ]
+    },
+    "identity_bindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "person_id",
+          "track_id",
+          "product_git_sha",
+          "review_status"
+        ],
+        "properties": {
+          "person_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "track_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "product_git_sha": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{40}$"
+          },
+          "review_status": {
+            "enum": [
+              "unreviewed",
+              "reviewed",
+              "rejected"
+            ]
+          }
+        }
+      }
+    },
+    "spatial_reference": {
+      "type": "string",
+      "minLength": 1
+    },
+    "control_expectations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "scope",
+          "command",
+          "review_status"
+        ],
+        "properties": {
+          "scope": {
+            "enum": [
+              "C_REQUEST",
+              "A_APPLIED",
+              "VIEWER"
+            ]
+          },
+          "command": {
+            "enum": [
+              "OPEN",
+              "HOLD",
+              "CLOSE"
+            ]
+          },
+          "review_status": {
+            "enum": [
+              "unreviewed",
+              "reviewed",
+              "rejected"
+            ]
+          },
+          "start_us": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end_us": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "augmentation": {
+      "$ref": "#/$defs/augmentation"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:elevsafe:pcr-annotation:v1",
+  "title": "ElevSafe PCR scenario annotation v1",
+  "$defs": {
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "enum": [
+            "FALL",
+            "IMMOBILE"
+          ]
+        },
+        "person_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "start_us": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_us": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "delay_min_us": {
+          "type": "integer"
+        },
+        "delay_max_us": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "uncertainty_us": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "recovery_us": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "review_status": {
+          "enum": [
+            "unreviewed",
+            "reviewed",
+            "rejected"
+          ]
+        },
+        "position": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            },
+            "z": {
+              "type": "number"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "x",
+            "y"
+          ]
+        },
+        "zone": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "negative": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "start_us",
+        "end_us"
+      ],
+      "properties": {
+        "type": {
+          "enum": [
+            "FALL",
+            "IMMOBILE"
+          ]
+        },
+        "start_us": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_us": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "review_status": {
+          "enum": [
+            "unreviewed",
+            "reviewed",
+            "rejected"
+          ]
+        }
+      }
+    },
+    "augmentation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "parent_pcr_sha256",
+        "source_session_id",
+        "parent_annotation",
+        "steps",
+        "output_pcr_sha256",
+        "frame_mapping",
+        "time_mapping",
+        "transformed_annotation",
+        "labels_preserved",
+        "needs_review"
+      ],
+      "properties": {
+        "parent_pcr_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "source_session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parent_annotation": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "parameters",
+              "seed",
+              "tool_version"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "minLength": 1
+              },
+              "parameters": {
+                "type": "object"
+              },
+              "seed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "tool_version": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "output_pcr_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "frame_mapping": {
+          "type": "string",
+          "minLength": 1
+        },
+        "time_mapping": {
+          "type": "string",
+          "minLength": 1
+        },
+        "transformed_annotation": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "labels_preserved": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "needs_review": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
