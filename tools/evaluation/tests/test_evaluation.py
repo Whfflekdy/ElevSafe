@@ -15,6 +15,8 @@ import zstandard
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from annotations import import_templates, template, validate_annotation, write_templates
 from dataset import collect, load_reader, read_json, validate_manifest, write_json, write_session_input
+from evaluation import parser, run_selection
+from reporting import report
 from scoring import extract_events, score, summarize
 
 
@@ -59,6 +61,105 @@ def synthetic_pcr(path):
                          b"\0"*32, len(payload), len(compressed))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(header + compressed)
+
+
+class HoldoutTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(self.root.rmdir)
+        self.ev = row(scenario_id="ev", pcr="raw/EV_s4-4_t03.pcr", split="unassigned",
+                      source_session_id="ev-source")
+        self.derived = row(scenario_id="variant", pcr="augmented/renamed.pcr", pcr_sha256="1"*64,
+                           source_session_id="ev-source", source_type="augmented",
+                           source_relation="confirmed", split="unassigned", augmentation={
+                               "source_session_id": "ev-source", "parent_pcr_sha256": "0"*64,
+                               "output_pcr_sha256": "1"*64})
+        self.dev = row(scenario_id="dev", pcr_sha256="2"*64, source_session_id="dev", split="development")
+        self.val = row(scenario_id="val", pcr_sha256="3"*64, source_session_id="val", split="validation")
+        self.reg = row(scenario_id="reg", pcr_sha256="4"*64, source_session_id="reg")
+        self.unassigned = row(scenario_id="legacy", pcr_sha256="5"*64, source_session_id="legacy",
+                              split="unassigned")
+        self.entries = self.manifest(self.ev, self.derived, self.dev, self.val, self.reg, self.unassigned)
+
+    def manifest(self, *rows, references=()):
+        return validate_manifest({"schema_version": 1, "entries": list(rows)}, self.root, references)
+
+    def select(self, *options, entries=None):
+        args = parser().parse_args(["run", "--manifest", "data.json", "--reader", "reader.py",
+                                    "--runner", "runner", "--output", "new", *options])
+        selected, _ = run_selection(args, self.entries if entries is None else entries)
+        return {item["scenario_id"] for item in selected}
+
+    def test_default_and_purpose_split_selection(self):
+        self.assertEqual(self.select(), {"dev", "val", "reg", "legacy"})
+        self.assertEqual(self.select("--split", "development"), {"dev"})
+        self.assertEqual(self.select("--split", "validation"), {"val"})
+        self.assertEqual(self.select("--purpose", "regression"), {"reg"})
+        self.assertEqual(self.select("--purpose", "tuning"), {"dev", "val"})
+        self.assertEqual(self.select("--purpose", "final", "--split", "test"), {"ev", "variant"})
+        self.assertFalse(self.entries["variant"]["lineage_review"])
+
+    def test_tuning_and_analysis_reject_explicit_holdout_or_unassigned(self):
+        for options in (("--purpose", "tuning", "--scenario", "ev"),
+                        ("--analysis", "--cohort", "all", "--scenario", "variant"),
+                        ("--cohort", "augmented", "--analysis"),
+                        ("--split", "test")):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "EV_/test"):
+                self.select(*options)
+        with self.assertRaisesRegex(ValueError, "unassigned"):
+            self.select("--purpose", "tuning", "--scenario", "legacy")
+        with self.assertRaisesRegex(ValueError, "requires"):
+            self.select("--purpose", "final")
+        with self.assertRaisesRegex(ValueError, "EV_/test"):
+            self.select(entries=self.manifest(self.ev))
+
+    def test_holdout_reassignment_and_separate_manifest_copies(self):
+        for record in ({**self.ev, "split": "development"},
+                       {**self.ev, "pcr": "processed/EV_s4-4_t03.pcr", "source_type": "real_processed",
+                        "split": "validation"}):
+            with self.assertRaisesRegex(ValueError, "EV_/test lineage crosses"):
+                self.manifest(record)
+        renamed = {**self.ev, "scenario_id": "copy", "pcr": "moved.pcr", "source_session_id": "other"}
+        child = {**self.derived, "scenario_id": "child", "source_session_id": "other",
+                 "augmentation": {**self.derived["augmentation"], "source_session_id": "other"}}
+        entries = self.manifest(renamed, child, references=[self.ev])
+        self.assertEqual({row["split"] for row in entries.values()}, {"test"})
+        with self.assertRaisesRegex(ValueError, "EV_/test lineage crosses"):
+            self.manifest({**renamed, "split": "development"}, references=[self.ev])
+        with self.assertRaisesRegex(ValueError, "crosses dataset splits"):
+            self.manifest({**self.dev, "split": "validation"}, references=[self.dev])
+
+    def test_unresolved_derivative_is_marked_and_excluded_from_tuning(self):
+        unknown = {**self.derived, "split": "development", "source_session_id": "unknown"}
+        orphan = {**unknown, "scenario_id": "orphan", "augmentation": None}
+        candidate = row(scenario_id="pending", pcr_sha256="6"*64, source_session_id="pending",
+                        split="validation", source_type="real_processed", source_relation="candidate",
+                        source_candidate="val")
+        entries = self.manifest(self.dev, self.val, unknown, orphan, candidate)
+        self.assertTrue(all(entries[name]["lineage_review"] for name in ("variant", "orphan", "pending")))
+        self.assertEqual(self.select("--purpose", "tuning", "--cohort", "all", "--analysis", entries=entries),
+                         {"dev", "val"})
+        self.assertEqual(self.select("--analysis", entries=entries), {"dev", "val"})
+        with self.assertRaisesRegex(ValueError, "lineage requires review"):
+            self.select("--purpose", "tuning", "--scenario", "orphan", entries=entries)
+
+    def test_report_separates_test_and_counts_shared_source_once(self):
+        def result(item):
+            return {**item, "annotation_level": None, "product_git_sha": None, "status": "NOT_EVALUABLE",
+                    "frames": 0, "observed_fall": None, "observed_immobile": None, "reason": None}
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            rows = [result(self.entries[name]) for name in ("dev", "ev", "variant")]
+            report(path, rows, {})
+            summary = read_json(path / "evaluation-summary.json")
+            self.assertEqual(summary["scope"], "non_test")
+            self.assertEqual(summary["combined"]["scenarios"], 1)
+            self.assertEqual(summary["by_split"]["test"]["combined"]["scenarios"], 2)
+            self.assertEqual(summary["by_split"]["test"]["combined"]["unique_sources"], 1)
+            self.assertEqual(summary["by_split"]["test"]["real_only"]["scenarios"], 1)
+            report(path, rows[1:], {"purpose": "final", "selected_splits": ["test"]})
+            self.assertEqual(read_json(path / "evaluation-summary.json")["scope"], "test")
 
 
 class ScoringTests(unittest.TestCase):
@@ -180,6 +281,23 @@ class DatasetTests(unittest.TestCase):
         self.assertTrue(all(r["source_relation"] == "candidate" for r in result["entries"]
                             if r["source_type"] == "real_processed"))
 
+    def test_ev_inventory_classifies_processed_candidates_and_renamed_copies(self):
+        raw = self.root / "20261128/raw/EV_s4-4_t03.pcr"
+        synthetic_pcr(raw)
+        raw.write_bytes(raw.read_bytes()[:8] + struct.pack("<Q", 1) + raw.read_bytes()[16:])
+        processed = raw.parent.parent / "processed" / raw.name
+        processed.parent.mkdir()
+        renamed = processed.with_name("renamed.pcr")
+        renamed.write_bytes(raw.read_bytes())
+        processed.write_bytes(raw.read_bytes()[:8] + struct.pack("<Q", 2) + raw.read_bytes()[16:])
+        records = collect(self.root, self.reader)["entries"]
+        self.assertEqual(len(records), 8)
+        for item in records:
+            name = Path(item["pcr"]).name
+            self.assertEqual(item["split"], "unassigned" if name == "synthetic.pcr" else "test")
+            if item["pcr"] == processed.relative_to(self.root).as_posix():
+                self.assertTrue(item["lineage_review"])
+
     def test_artifacts_csv_roundtrip_duplicate_id_and_split(self):
         self.assertEqual({r["session_id"] for r in self.entries.values()}, {3, 8})
         self.assertTrue(all(r["empty_frames"] == 1 and r["last_us"] == 83_000 for r in self.entries.values()))
@@ -206,6 +324,32 @@ class DatasetTests(unittest.TestCase):
         session.frames[1].points[0].x = float("nan")
         with tempfile.TemporaryFile() as stream, self.assertRaisesRegex(ValueError, "non-finite.*14"):
             write_session_input(self.reader, session, stream)
+
+    @unittest.skipUnless(os.getenv("ELEVSAFE_EVALUATION_RUNNER"), "set ELEVSAFE_EVALUATION_RUNNER")
+    def test_cli_final_runs_only_after_explicit_holdout_request(self):
+        self.pcr.rename(self.pcr.with_name("EV_fixture.pcr"))
+        manifest = collect(self.root, self.reader)
+        cfg = Path(__file__).resolve().parents[3] / "backend/tests/data/signal_integration.cfg"
+        for entry in manifest["entries"]:
+            entry.update(config={"path": str(cfg), "sha256": hashlib.sha256(cfg.read_bytes()).hexdigest()})
+        path = self.root / "manifest.json"
+        write_json(path, manifest)
+        command = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "evaluation.py"),
+                   "run", "--manifest", str(path), "--runner", os.environ["ELEVSAFE_EVALUATION_RUNNER"],
+                   "--analysis", "--cohort", "all"]
+        blocked = self.root / "blocked"
+        denied = subprocess.run([*command, "--output", str(blocked)], capture_output=True, text=True)
+        self.assertEqual(denied.returncode, 2, denied.stderr)
+        self.assertIn("EV_/test", denied.stderr)
+        self.assertFalse(blocked.exists())
+        output = self.root / "final"
+        final = subprocess.run([*command, "--purpose", "final", "--split", "test", "--output", str(output)],
+                               capture_output=True, text=True)
+        self.assertEqual(final.returncode, 0, final.stderr)
+        metadata = read_json(output / "run-metadata.json")
+        self.assertEqual(metadata["selected_splits"], ["test"])
+        self.assertEqual(metadata["processed_scenarios"], 2)
+        self.assertEqual(read_json(output / "evaluation-summary.json")["scope"], "test")
 
     @unittest.skipUnless(os.getenv("ELEVSAFE_EVALUATION_RUNNER"), "set ELEVSAFE_EVALUATION_RUNNER")
     def test_runner_timing_repeatability_and_cli_errors(self):

@@ -13,7 +13,7 @@ from pathlib import Path
 from jsonschema import ValidationError
 
 from annotations import import_templates, load_annotations, write_templates
-from dataset import SOURCES, collect, load_reader, pcr_path, read_json, sha256, validate_manifest, write_json
+from dataset import SOURCES, SPLITS, collect, load_reader, pcr_path, read_json, sha256, validate_manifest, write_json
 from reporting import report
 from runner import asset_path, locate_session, run_session
 from scoring import extract_events, score
@@ -23,7 +23,13 @@ def dataset(args):
     manifest = read_json(args.manifest)
     root = (Path(args.data_root) if args.data_root else
             Path(args.manifest).resolve().parent / manifest["data_root"]).resolve(strict=True)
-    return manifest, root, validate_manifest(manifest, root)
+    references = []
+    if reference_path := getattr(args, "reference_manifest", None):
+        reference_path = Path(reference_path).resolve(strict=True)
+        reference = read_json(reference_path)
+        reference_root = (reference_path.parent / reference["data_root"]).resolve()
+        references = list(validate_manifest(reference, reference_root).values())
+    return manifest, root, validate_manifest(manifest, root, references)
 
 
 def selected(args, entries):
@@ -39,6 +45,41 @@ def selected(args, entries):
     return rows
 
 
+def run_selection(args, entries):
+    if args.purpose == "final" and args.split != "test":
+        raise ValueError("final evaluation requires --purpose final --split test")
+    if args.split == "test" and args.purpose != "final":
+        raise ValueError("protected EV_/test data require --purpose final --split test")
+    allowed = {
+        "evaluation": SPLITS - {"test"}, "tuning": {"development", "validation"},
+        "regression": {"regression"}, "final": {"test"},
+    }[args.purpose]
+    if args.split and args.split not in allowed:
+        raise ValueError(f"--purpose {args.purpose} does not allow the {args.split} split")
+    candidates = selected(args, entries)
+    rows, excluded = [], []
+    for row in candidates:
+        split = row["split"]
+        if split == "test" and args.purpose != "final":
+            reason = "protected EV_/test lineage requires --purpose final --split test"
+        elif split not in allowed:
+            reason = f"{split} is not allowed for {args.purpose}"
+        elif args.purpose != "final" and row.get("lineage_review"):
+            reason = "source lineage requires review before non-test use; supply a trusted --reference-manifest"
+        elif args.split and split != args.split:
+            continue
+        else:
+            rows.append(row)
+            continue
+        excluded.append((row["scenario_id"], reason))
+    if excluded and (args.scenario or args.pcr or args.session is not None or not rows):
+        scenario, reason = excluded[0]
+        raise ValueError(f"{scenario}: {reason}")
+    if not rows:
+        raise ValueError("no scenarios match the requested purpose and split")
+    return rows, len(excluded)
+
+
 def output_directory(path):
     path = Path(path).resolve()
     path.mkdir(parents=True, exist_ok=False)
@@ -52,7 +93,7 @@ def json_line(stream, item):
 def run(args):
     manifest, root, entries = dataset(args)
     labels = load_annotations(args.annotations, entries)
-    rows = selected(args, entries)
+    rows, excluded = run_selection(args, entries)
     reader = load_reader(args.reader)
     executable = Path(args.runner).resolve(strict=True)
     assets = Path(args.asset_root or Path(args.manifest).resolve().parent).resolve(strict=True)
@@ -61,6 +102,10 @@ def run(args):
         "schema_version": 1, "run_id": str(uuid.uuid4()),
         "started_utc": datetime.now(timezone.utc).isoformat(), "mode": "offline_pcr_observation_clock",
         "analysis_only": args.analysis, "data_root": str(root), "manifest_schema_version": manifest["schema_version"],
+        "purpose": args.purpose, "requested_split": args.split,
+        "selected_splits": sorted({row["split"] for row in rows}),
+        "selected_scenarios": len(rows), "excluded_by_purpose": excluded,
+        "reference_manifest_sha256": sha256(args.reference_manifest) if args.reference_manifest else None,
         "manifest_sha256": sha256(args.manifest),
         "annotation_schema_version": 1,
         "annotations_sha256": sha256(args.annotations) if args.annotations else None,
@@ -70,6 +115,8 @@ def run(args):
                              if path.suffix in {".py", ".json", ".cpp"}},
         "product_git_sha": None, "configuration": None, "profiles": {},
     }
+    if excluded:
+        print(f"Excluded {excluded} scenario(s) by split or lineage policy", flush=True)
     results, detected_events = [], {}
     with (directory / "frame-results.jsonl").open("w", encoding="utf-8", newline="\n") as frames_out:
         for row in rows:
@@ -120,6 +167,7 @@ def run(args):
             results.append(result)
             print(f"{scenario}: {result['status']} ({result['frames']} frames)", flush=True)
     write_json(directory / "detected-events.json", detected_events)
+    metadata["processed_scenarios"] = sum(bool(row["frames"]) for row in results)
     report(directory, results, metadata)
     print(directory / "evaluation-report.html")
     return 1 if any(row["status"] == "RUN_ERROR" for row in results) else 0
@@ -182,6 +230,7 @@ def parser():
         if name in {"validate", "run"}:
             command.add_argument("--annotations")
             command.add_argument("--asset-root")
+            command.add_argument("--reference-manifest", help="trusted full manifest for cross-manifest lineage checks")
             command.add_argument("--reader", default=reader_default, required=name == "run" and not reader_default,
                                  help="path to Radar Studio pcr_loader.py; enables full PCR/session validation")
         if name in {"run", "templates"}:
@@ -198,6 +247,9 @@ def parser():
             command.add_argument("--pcr")
             command.add_argument("--session", type=int)
             command.add_argument("--analysis", action="store_true")
+            command.add_argument("--split", choices=sorted(SPLITS))
+            command.add_argument("--purpose", choices=("evaluation", "tuning", "final", "regression"),
+                                 default="evaluation")
     regenerate = sub.add_parser("report", help="regenerate aggregate views from an existing run")
     regenerate.add_argument("--run", required=True)
     regenerate.add_argument("--output", required=True)

@@ -4,16 +4,22 @@ import csv
 import html
 from pathlib import Path
 
-from dataset import write_json
+from dataset import SPLITS, write_json
 from scoring import STATUSES, summarize
 
 FIELDS = ("scenario_id", "source_session_id", "pcr", "pcr_sha256", "session_id", "source_type",
-          "split", "annotation_level", "status", "reason", "frames", "observed_fall", "observed_immobile")
+          "split", "lineage_review", "annotation_level", "status", "reason", "frames", "observed_fall",
+          "observed_immobile")
 
 
 def report(directory, rows, metadata):
     directory = Path(directory)
-    summary = summarize(rows)
+    by_split = {split: [row for row in rows if row.get("split", "unassigned") == split] for split in sorted(SPLITS)}
+    non_test = [row for row in rows if row.get("split") != "test"]
+    mixed = bool(non_test and by_split["test"])
+    summary = summarize(non_test if mixed else rows)
+    summary["scope"] = "test" if by_split["test"] and not mixed else "non_test"
+    summary["by_split"] = {split: summarize(group) for split, group in by_split.items()}
     write_json(directory / "scenario-results.json", rows)
     write_json(directory / "evaluation-summary.json", summary)
     write_json(directory / "run-metadata.json", metadata)
@@ -48,6 +54,10 @@ def emit_html(path, rows, summary, metadata):
         "Combined는 실제와 합성의 혼합 시험입니다. ‘—’는 미산출입니다.</p>",
         "<h2>실행 기준</h2>",
         table(("항목", "값"), [
+            ("실행 목적", metadata.get("purpose")),
+            ("선택 분할", ", ".join(metadata.get("selected_splits", [])) or None),
+            ("선택 / 처리 시나리오", f"{metadata.get('selected_scenarios', len(rows))} / "
+                                 f"{metadata.get('processed_scenarios', sum(bool(row['frames']) for row in rows))}"),
             ("제품 Git SHA", ", ".join(versions) or None),
             ("실행 파일 SHA256", metadata.get("runner_sha256")),
             ("Dataset SHA256", metadata.get("manifest_sha256")),
@@ -58,10 +68,18 @@ def emit_html(path, rows, summary, metadata):
         ]),
         table(("Config", "Background Map"), environment),
         "<h2>데이터 구분별 결과</h2>",
+        f"<p>요약 범위: {summary['scope']}. 분할별 결과는 아래 표에서 확인할 수 있습니다.</p>",
         table(("그룹", "세션", "원본 그룹", *STATUSES, "성공률"),
               ((name, summary[name]["scenarios"], summary[name]["unique_sources"],
                 *(summary[name]["statuses"][key] for key in STATUSES), rate(summary[name]["pass_rate"]))
                for name in groups)),
+        "<h2>분할별 결과</h2>",
+        table(("분할", "그룹", "세션", "원본 그룹", *STATUSES),
+              ((split, group, counts["scenarios"], counts["unique_sources"],
+                *(counts["statuses"][status] for status in STATUSES))
+               for split, cohorts in summary["by_split"].items()
+               for group in ("real_only", "augmented_only", "combined")
+               for counts in (cohorts[group],))),
         "<h2>사건별 지표</h2>",
         table(("그룹", "정답 단위", "사건", "TP", "FP", "FN", "Precision", "Recall", "F1", "지연 중앙값 (µs)"),
               ((name, level, event, value["tp"], value["fp"], value["fn"], rate(value["precision"]),
@@ -69,8 +87,9 @@ def emit_html(path, rows, summary, metadata):
                for name in groups[:3] for level, data in summary[name]["events"].items()
                for event, value in data.items())),
         "<h2>세션별 결과</h2>",
-        table(("시나리오", "PCR", "세션", "프레임", "관측 FALL", "관측 IMMOBILE", "결과", "사유"),
-              ((row["scenario_id"], row["pcr"], row["session_id"], row["frames"], row["observed_fall"],
+        table(("시나리오", "분할", "계보", "PCR", "세션", "프레임", "관측 FALL", "관측 IMMOBILE", "결과", "사유"),
+              ((row["scenario_id"], row.get("split"), "검토 필요" if row.get("lineage_review") else None,
+                row["pcr"], row["session_id"], row["frames"], row["observed_fall"],
                 row["observed_immobile"], row["status"], row["reason"]) for row in rows)),
         "<h2>확인된 불일치</h2>",
         table(("시나리오", "FP / FN", "사건", "관측·정답 시각 (µs)"),

@@ -32,6 +32,12 @@ Inventory는 PCR마다 SHA256과 내부 세션 수를 읽고, 첫 관측을 0으
 
 같은 PCR 해시와 내부 세션 ID는 동일 레코드로 표시합니다. 이름이 같고 해시가 다른 edited PCR에는 `candidate`만 부여합니다. 원본을 확인한 경우 동일 `source_session_id`를 지정하고 관계를 `confirmed`로 기록합니다. 분할은 `development`, `validation`, `test`, `regression`, `unassigned`를 지원합니다. 동일 원본·동일 파일 세션·확인되지 않은 raw/processed 후보의 서로 다른 분할 배정을 검사합니다. 식별 가능한 피험자·환경 그룹의 분할은 데이터 담당자가 관리합니다.
 
+### EV_ 독립 평가
+
+`EV_` 접두사가 붙은 촬영은 고정한 알고리즘과 임계값을 평가하는 `test` 분할입니다. 목록 생성과 검증은 파일명 외에 PCR SHA256·내부 세션 ID, `source_session_id`, raw/processed 후보, 증강 부모 계보를 따라 해당 분할을 유지합니다. 기존 목록의 `unassigned` EV_ 행은 읽을 때 `test`로 해석합니다. 다른 분할로 배정한 행은 오류로 표시합니다. 가공 후보와 확인할 수 없는 증강 계보는 `lineage_review: true`로 표시합니다.
+
+별도 목록이나 이름을 바꾼 복사본을 사용할 때는 원본·가공·증강의 관계를 담은 **신뢰한 전체 목록**을 `--reference-manifest`로 함께 지정합니다. 증강 도구에 원본 `--parent-manifest`를 넘겨 원본 분할과 계보가 파생 목록에 남도록 합니다. 이름과 내용이 모두 바뀌었고 계보도 누락된 파일의 출처는 이 도구에서 알아낼 수 없습니다. 전체 목록과 검토 기록을 보존하고, 독립 평가 결과를 튜닝 입력으로 다시 사용하지 않습니다.
+
 검토자는 CSV의 `sources`, `review_status`, `evaluable`을 작성합니다. `expected_types`와 `forbidden_types`에는 `FALL|IMMOBILE`처럼 구분자를 사용할 수 있습니다. 사건 수준의 `expected_json`과 `negative_windows_json`은 스키마의 배열을 그대로 입력합니다. CSV는 템플릿 작성용이며 리뷰된 다중 인물 대응이나 자세한 공간·제어 조건은 JSON에서 편집합니다. 영상/PCR 동기점이나 독립 관측 출처가 없는 템플릿은 `unreviewed`로 남습니다. 출처와 승인 상태를 적어도 품질을 자동 인증하지는 않으므로 팀 검토가 필요합니다.
 
 `annotation.schema.json`은 데이터 참조와 cfg·맵 해시, 사건·부정 범위, 시간 불확실성, 인물 대응, 선택적 공간·문 명령 및 증강 계보를 관리합니다. `start_us`·`end_us`는 첫 관측 기준입니다. 사건 수준에는 최대 허용 지연과 동기 불확실성을 명시합니다. 증강 평가에는 원본 PCR 해시·세션 및 정답, 변형 순서와 파라미터·Seed·도구 버전, 출력 해시, 프레임/시간 대응, 정답 보존과 검토 상태가 필요합니다.
@@ -40,12 +46,20 @@ Inventory는 PCR마다 SHA256과 내부 세션 수를 읽고, 첫 관측을 0으
 
 ```text
 python -B tools/evaluation/evaluation.py run --manifest dataset.json --annotations reviewed.json --reader <pcr_loader.py> --runner <Release-runner> --output run-01
-python -B tools/evaluation/evaluation.py run --manifest <bundle>/dataset-manifest.json --annotations <bundle>/annotations.json --reader <pcr_loader.py> --runner <Release-runner> --cohort augmented --analysis --output augmented-run-01
+python -B tools/evaluation/evaluation.py run --manifest <bundle>/dataset-manifest.json --annotations <bundle>/annotations.json --reference-manifest dataset.json --reader <pcr_loader.py> --runner <Release-runner> --cohort augmented --analysis --output augmented-run-01
 python -B tools/evaluation/evaluation.py run --manifest dataset.json --pcr 20261113/raw/s3-7_t01.pcr --session 0 --analysis --reader <pcr_loader.py> --runner <Release-runner> --output probe-01
 python -B tools/evaluation/evaluation.py report --run run-01 --output rerender-01
 ```
 
 `--cohort real|augmented|all`, `--date`, 반복할 수 있는 `--scenario`를 지원합니다. 지정한 cfg·맵이 없거나 해시가 달라졌으면 `RUN_ERROR`로 기록합니다. 담당자가 환경 설정을 확인하지 않은 데이터는 정식 채점에서 `NOT_EVALUABLE`입니다. 출력 디렉터리는 새 이름을 사용합니다. 종료 코드 0이면 실행·리포트 작성이 완료됐고, FAIL 시험이 있어도 결과를 읽을 수 있습니다. 종료 코드 1은 실행 오류 또는 목록 오류, 2는 명령·명세 오류입니다.
+
+```text
+python -B tools/evaluation/evaluation.py run --manifest dataset.json --purpose tuning --split development --reader <pcr_loader.py> --runner <Release-runner> --output tuning-dev
+python -B tools/evaluation/evaluation.py run --manifest dataset.json --purpose tuning --split validation --reader <pcr_loader.py> --runner <Release-runner> --output tuning-validation
+python -B tools/evaluation/evaluation.py run --manifest dataset.json --annotations reviewed.json --purpose final --split test --reader <pcr_loader.py> --runner <Release-runner> --output holdout-final
+```
+
+기존 `run` 호출은 비-test 평가로 동작합니다. 계보가 미확인인 가공·증강 데이터는 일반 평가와 분석에서도 제외됩니다. 별도 목록의 가공·증강 데이터를 사용하려면 원본까지 연결하는 `--reference-manifest`를 전달합니다. `--purpose tuning`은 `development`와 `validation`만 사용하고 `unassigned`는 제외합니다. 분할이나 계보 정책에 걸리는 입력을 개별 선택하면 이유와 함께 실패합니다. `--purpose regression`은 `regression` 전용입니다. 독립 평가는 `--purpose final --split test`를 함께 지정합니다. `--cohort all`이나 `--analysis`에서도 같은 분할 정책이 적용됩니다. 실행 메타데이터에 목적, 요청 및 포함 분할, 선택·처리 건수를 기록하고, 보고서는 분할별 실제·증강 결과를 따로 집계합니다.
 
 Reader → 길이·해시 검사 → 세션별 바이너리 입력 → `RadarFrame` → `toSignalFrame()` → `SignalPipeline::process()` → `TrackingDemo::observe()`가 실제 경로입니다. 세션마다 프로세스를 새로 시작하며 빈 프레임도 호출합니다. 원시 첫 `delta_us`는 보존하고 관측은 0부터 시작합니다. 내부 세션 wire v1은 little-endian의 반복 `uint32 frameCount, uint64 deltaUs, uint32 pointCount, pointCount × (5 float32, int32 targetId)`입니다. 이 wire는 도구 내부에서만 사용합니다.
 

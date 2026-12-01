@@ -8,6 +8,7 @@ import re
 import statistics
 import struct
 import sys
+from collections import defaultdict, deque
 from pathlib import Path
 
 import zstandard
@@ -137,6 +138,12 @@ def collect(root, reader, *, assume_type=None):
         except (OSError, ValueError, RuntimeError, OverflowError, struct.error) as error:
             errors.append({"pcr": relative.as_posix(), "error": str(error)})
     link_sources(entries)
+    protected = holdout_scenarios(entries)
+    pending = unresolved_lineage(entries)
+    for row in entries:
+        if row["scenario_id"] in protected:
+            row["split"] = "test"
+        row["lineage_review"] = row["scenario_id"] in pending
     return {
         "schema_version": 1, "data_root": str(root), "reader_sha256": sha256(reader.__file__),
         "file_count": len(paths), "unique_file_sha256": len({entry["pcr_sha256"] for entry in entries}),
@@ -167,7 +174,78 @@ def link_sources(entries):
             row["source_relation"] = "candidate"
 
 
-def validate_manifest(manifest, root):
+def holdout_scenarios(rows, references=()):
+    """Follow known source, exact-copy and parent links, including renamed recordings."""
+    primary_count = len(rows)
+    rows = [*rows, *references]
+    keys_by_row, owners = [], defaultdict(list)
+    protected = set()
+    for index, row in enumerate(rows):
+        identity = f"{row['pcr_sha256']}:{row['session_id']}"
+        keys = {row["source_session_id"], identity}
+        if candidate := row.get("source_candidate"):
+            keys.add(candidate)
+        if provenance := row.get("augmentation"):
+            if parent := provenance.get("parent_pcr_sha256"):
+                keys.add(f"{parent}:{row['session_id']}")
+            if source := provenance.get("source_session_id"):
+                keys.add(source)
+        keys_by_row.append(keys)
+        for key in keys:
+            owners[key].append(index)
+        if row["split"] == "test" or Path(row["pcr"]).stem.casefold().startswith("ev_"):
+            protected.add(index)
+    queue = deque(protected)
+    while queue:
+        for key in keys_by_row[queue.popleft()]:
+            for index in owners.pop(key, ()):
+                if index not in protected:
+                    protected.add(index)
+                    queue.append(index)
+    # Reference manifests may reuse scenario IDs, so use the primary rows only.
+    return {rows[i]["scenario_id"] for i in protected if i < primary_count}
+
+
+def unresolved_lineage(rows, references=()):
+    """A tuning derivative needs a traceable original in the manifest or its reference."""
+    originals = set()
+    verified = set()
+    pending = []
+    for index, row in enumerate([*rows, *references]):
+        identity = (row["pcr_sha256"], row["session_id"], row["source_session_id"])
+        if row["source_type"] == "real_raw" and row["source_relation"] == "original":
+            originals.add(row["source_session_id"])
+            verified.add(identity)
+        else:
+            pending.append((index, row, identity))
+    # Each successful pass establishes at least one new link. Chains can traverse processed
+    # recordings or earlier augmentations in any manifest order.
+    while pending:
+        remaining = []
+        for index, row, identity in pending:
+            relation = row["source_relation"]
+            source = row["source_session_id"]
+            provenance = row.get("augmentation") or {}
+            parent = (provenance.get("parent_pcr_sha256"), row["session_id"], source)
+            if row["source_type"] == "real_processed":
+                linked = ((relation == "confirmed" and source in originals)
+                          or (relation == "exact_copy" and identity in verified))
+            else:
+                linked = (row["source_type"] == "augmented" and relation == "confirmed"
+                          and provenance.get("source_session_id") == source
+                          and provenance.get("output_pcr_sha256") == row["pcr_sha256"]
+                          and parent in verified)
+            if linked:
+                verified.add(identity)
+            else:
+                remaining.append((index, row, identity))
+        if len(remaining) == len(pending):
+            return {row["scenario_id"] for index, row, _ in remaining if index < len(rows)}
+        pending = remaining
+    return set()
+
+
+def validate_manifest(manifest, root, references=()):
     if manifest.get("schema_version") != 1 or not isinstance(manifest.get("entries"), list):
         raise ValueError("unsupported manifest schema")
     entries, groups = {}, {}
@@ -184,8 +262,24 @@ def validate_manifest(manifest, root):
             raise ValueError(f"invalid PCR SHA256: {scenario}")
         if type(row["session_id"]) is not int or row["session_id"] < 0:
             raise ValueError(f"invalid PCR session: {scenario}")
+        if row.get("source_candidate") is not None and not isinstance(row["source_candidate"], str):
+            raise ValueError(f"invalid source candidate: {scenario}")
+        if (provenance := row.get("augmentation")) is not None and (
+                not isinstance(provenance, dict) or any(not isinstance(provenance.get(key), str)
+                for key in ("parent_pcr_sha256", "source_session_id", "output_pcr_sha256"))):
+            raise ValueError(f"invalid augmentation lineage: {scenario}")
         pcr_path(root, row["pcr"])
-        entries[scenario] = row
+        entries[scenario] = row.copy()
+    rows = list(entries.values())
+    protected = holdout_scenarios(rows, references)
+    pending = unresolved_lineage(rows, references)
+    for scenario, row in entries.items():
+        if scenario in protected:
+            if row["split"] not in {"test", "unassigned"}:
+                raise ValueError(f"protected EV_/test lineage crosses dataset splits: {scenario} ({row['split']})")
+            row["split"] = "test"
+        row["lineage_review"] = scenario in pending
+    for row in [*references, *entries.values()]:
         if row["split"] != "unassigned":
             groups.setdefault(row["source_session_id"], set()).add(row["split"])
             identities.setdefault((row["pcr_sha256"], row["session_id"]), set()).add(row["split"])
