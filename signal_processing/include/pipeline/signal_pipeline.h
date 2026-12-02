@@ -76,6 +76,19 @@ struct GhostFilterConfig {
     float door_y_min = -0.35f;
     float door_y_max = 0.15f;
     float door_x = 0.60f;
+    // 문짝 규칙 (12/2): 문 앞에서 머리 ≥ leaf_ztop, 점 높이 중앙값 ≥ leaf_zp50, 하위 10% 높이 ≥ leaf_zp10 이면
+    //   문짝·문틀 (점 수와 상관없이). 하위 10% 조건: 사람이 섞이면 다리·몸통 점이 아래에 생김 → 남김
+    //   (5차 S4-3_t03: 문이 열리는 동안 문 앞에 선 사람+문짝 덩어리 p10 0.83~1.21. 문짝 덩어리는 94%가 1.4 이상)
+    //   문이 열리고 닫힐 때 문짝 덩어리(100~400점)가 C 에서 1~2초짜리 유령 승객이 됨 (6차 특수 장면 6개에서 8번)
+    //   근거: 5·6차 조정용 문 앞 덩어리. 머리 ≥ 2.05 덩어리는 중앙값 ≥ 1.9 가 84% (2950/3523),
+    //         사람(머리 < 2.05)은 중앙값 대부분 1.2~1.6, 사람과 문짝이 붙은 덩어리도 중앙값 ≤ 1.5 라 남음
+    bool door_leaf = false;
+    float leaf_ztop = 2.05f;
+    float leaf_zp50 = 1.90f;
+    float leaf_zp10 = 1.40f;
+    float leaf_x = 0.60f;
+    float leaf_y_min = -0.80f;
+    float leaf_y_max = 0.15f;
 
     static GhostFilterConfig fromConfig(const Config& cfg);
     bool isGhost(const Cluster& c) const;                   // 크기·위치 규칙
