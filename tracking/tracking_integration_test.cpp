@@ -170,6 +170,42 @@ static void testDisplayGrace() {
     }
 }
 
+// 7) 문 닫힘 화면 정리: 모든 승객을 캐빈 안에 그리고, 닫힌 문 너머 트랙은 빼기
+static void testClosedDoorDisplay() {
+    std::printf("[7] 문 닫힘 화면 정리\n");
+    {   // 문 쪽으로 걷다 끊긴 승객: 예측은 문 밖으로 가지만 화면 위치는 캐빈 안
+        TrackingEngine e;
+        FrameResult r; int f = 0;
+        for (int i = 0; i < 30; ++i, ++f)
+            r = e.processFrame(frame(f, {det(0, 1.20 - 0.035 * i, 1.7, DetZone::CABIN)}), DoorState::CLOSED);
+        const int id = r.tracks.empty() ? -1 : r.tracks[0].id;
+        for (int i = 0; i < 30; ++i, ++f) r = e.processFrame(frame(f, {}), DoorState::CLOSED);
+        const TrackOutput* t = find(r, id);
+        CHECK(t && t->lost && t->visible && t->y >= 0.0, "문 닫힘: 끊긴 승객 화면 위치가 문 밖으로 안 나감");
+        const Track* raw = nullptr;
+        for (const auto& k : e.manager().tracks()) if (k.id == id) raw = &k;
+        CHECK(raw && raw->y() < 0.0, "(확인) 추적 예측 위치 자체는 문 쪽으로 계속 감 - 표시만 묶음");
+    }
+    {   // 닫힌 문 너머(y -0.3) 확정 트랙: 문 닫힘이면 화면에서 빠지고, 열림이면 보임
+        auto run = [](DoorState door) {
+            TrackingEngine e;
+            FrameResult r;
+            for (int f = 0; f < 70; ++f) r = e.processFrame(frame(f, {det(0, -0.30, 1.7, DetZone::DOOR)}), door);
+            return r;
+        };
+        CHECK(run(DoorState::CLOSED).tracks.empty(), "문 닫힘: 문 너머 트랙은 화면에서 뺌");
+        CHECK(!run(DoorState::OPEN).tracks.empty(), "문 열림: 문 너머 트랙도 보임");
+    }
+    {   // 문턱(y -0.08)까지 걸어간 승객: 문 닫힘이면 문 안쪽(y >= 0)에 그림
+        TrackingEngine e;
+        FrameResult r;
+        for (int f = 0; f < 30; ++f)
+            r = e.processFrame(frame(f, {det(0, 0.30 - (f < 20 ? 0.0 : 0.019 * (f - 19)), 1.7, DetZone::CABIN)}), DoorState::CLOSED);
+        for (int f = 30; f < 40; ++f) r = e.processFrame(frame(f, {det(0, -0.08, 1.7, DetZone::DOOR)}), DoorState::CLOSED);
+        CHECK(!r.tracks.empty() && !r.tracks[0].lost && r.tracks[0].y >= 0.0, "문 닫힘: 문턱에 선 확정 승객도 문 안쪽에 그림");
+    }
+}
+
 int main() {
     testHallFilter();
     testEnterAndClose();
@@ -177,6 +213,7 @@ int main() {
     testLostDuringFall();
     testReset();
     testDisplayGrace();
+    testClosedDoorDisplay();
     std::printf(g_fail ? "\n실패 %d건\n" : "\n전부 통과\n", g_fail);
     return g_fail ? 1 : 0;
 }
