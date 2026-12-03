@@ -224,6 +224,13 @@ GhostFilterConfig GhostFilterConfig::fromConfig(const Config& cfg) {
     g.door_y_min = cfg.getFloat("ghost_filter.door_y_min", g.door_y_min);
     g.door_y_max = cfg.getFloat("ghost_filter.door_y_max", g.door_y_max);
     g.door_x = cfg.getFloat("ghost_filter.door_x", g.door_x);
+    g.door_leaf = cfg.getFloat("ghost_filter.door_leaf", 0.0f) != 0.0f;
+    g.leaf_ztop = cfg.getFloat("ghost_filter.leaf_ztop", g.leaf_ztop);
+    g.leaf_zp50 = cfg.getFloat("ghost_filter.leaf_zp50", g.leaf_zp50);
+    g.leaf_zp10 = cfg.getFloat("ghost_filter.leaf_zp10", g.leaf_zp10);
+    g.leaf_x = cfg.getFloat("ghost_filter.leaf_x", g.leaf_x);
+    g.leaf_y_min = cfg.getFloat("ghost_filter.leaf_y_min", g.leaf_y_min);
+    g.leaf_y_max = cfg.getFloat("ghost_filter.leaf_y_max", g.leaf_y_max);
     g.sensor_x = cfg.getFloat("sensor.tx", 0.0f);
     g.sensor_y = cfg.getFloat("sensor.ty", 0.0f);
     return g;
@@ -231,6 +238,9 @@ GhostFilterConfig GhostFilterConfig::fromConfig(const Config& cfg) {
 
 bool GhostFilterConfig::isGhost(const Cluster& c) const {
     if (c.num_points < min_points) return true;
+    if (door_leaf && c.z_top >= leaf_ztop && c.z_p50 >= leaf_zp50 && c.z_p10 >= leaf_zp10 && std::fabs(c.cx) <= leaf_x &&
+        c.cy >= leaf_y_min && c.cy <= leaf_y_max)
+        return true;   // 문짝·문틀 (점이 거의 다 문 위쪽)
     const bool in_door = door_band && c.cy >= door_y_min && c.cy <= door_y_max && std::fabs(c.cx) <= door_x;
     const bool in_zone = c.cy >= back_y ||
                          std::hypot(c.cx - sensor_x, c.cy - sensor_y) <= sensor_radius ||
