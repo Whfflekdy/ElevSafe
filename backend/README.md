@@ -9,6 +9,9 @@ consumer로 전달하는 단일 스레드 runtime입니다. `--signal-config PAT
 지정하면 Adapter를 통해 B `SignalPipeline`을 호출하고 결과를 console에 출력합니다.
 옵션을 생략하면 기존 수신/console 경로를 유지합니다. Radar 모드에서 `--signal-config`와
 `--websocket`을 함께 지정하면 아래 시연용 B→C→WebSocket 경로를 활성화합니다.
+
+`--danger-display-stabilization`은 Signal 설정과 WebSocket을 사용하는 Radar TCP 모드의 선택 옵션입니다. 기본값은 OFF입니다. 각 승객의 FALL/IMMOBILE 표시 좌표에 12cm 반경을 적용하고, 반경 밖 같은 방향의 새 검출이 250ms 이상 지속되면 최대 0.8m/s로 표시 위치를 따라갑니다. 검출 간격이 150ms를 넘거나 이전 검출과 18cm 넘게 벌어지거나 예측만 들어오면 이동 확인을 다시 시작합니다.
+기준점은 승객 ID와 Radar 세션별로 관리합니다. NORMAL에서는 곧바로 C의 좌표를 전송합니다. FALL/IMMOBILE 표시 좌표는 C의 추적 좌표와 달라질 수 있으며 안전 판단, 문 제어 및 기존 JSON 필드는 그대로 유지합니다.
 C Safety/State 판단과 물리 문 제어는 연결하지 않습니다.
 
 기존 WebSocket transport와 명시적 Mock 모드가 A-B 실행 경로와 공존합니다.

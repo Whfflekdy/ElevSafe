@@ -112,3 +112,7 @@ else()
     endif()
 endif()
 message(STATUS "WebSocket and existing CLI rejection tests passed")
+
+reject(2 --danger-display-stabilization)
+reject(2 --ws-mock --danger-display-stabilization)
+reject(2 --websocket --signal-config "${CMAKE_CURRENT_LIST_DIR}/data/signal_integration.cfg" --danger-display-stabilization --danger-display-stabilization)

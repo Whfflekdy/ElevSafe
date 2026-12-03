@@ -66,6 +66,10 @@ target_compile_options(elevsafe_tracking_adapter PUBLIC $<$<CXX_COMPILER_ID:MSVC
 target_link_libraries(elevsafe_backend PRIVATE elevsafe_tracking_adapter)
 
 enable_testing()
+add_executable(danger_display_stabilizer_test tests/danger_display_stabilizer_test.cpp)
+target_link_libraries(danger_display_stabilizer_test PRIVATE elevsafe_tracking_adapter nlohmann_json::nlohmann_json)
+add_test(NAME danger_display_stabilizer_test COMMAND danger_display_stabilizer_test)
+
 add_executable(tracking_adapter_test tests/tracking_adapter_test.cpp)
 target_link_libraries(tracking_adapter_test PRIVATE elevsafe_tracking_adapter elevsafe_websocket elevsafe_door_simulation nlohmann_json::nlohmann_json)
 add_test(NAME tracking_adapter_test COMMAND tracking_adapter_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/signal_integration.cfg)
