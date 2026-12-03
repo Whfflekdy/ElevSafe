@@ -76,10 +76,50 @@ struct GhostFilterConfig {
     float door_y_min = -0.35f;
     float door_y_max = 0.15f;
     float door_x = 0.60f;
+    // 문짝 규칙 (12/2): 문 앞에서 머리 ≥ leaf_ztop, 점 높이 중앙값 ≥ leaf_zp50, 하위 10% 높이 ≥ leaf_zp10 이면
+    //   문짝·문틀 (점 수와 상관없이). 하위 10% 조건: 사람이 섞이면 다리·몸통 점이 아래에 생김 → 남김
+    //   (5차 S4-3_t03: 문이 열리는 동안 문 앞에 선 사람+문짝 덩어리 p10 0.83~1.21. 문짝 덩어리는 94%가 1.4 이상)
+    //   문이 열리고 닫힐 때 문짝 덩어리(100~400점)가 C 에서 1~2초짜리 유령 승객이 됨 (6차 특수 장면 6개에서 8번)
+    //   근거: 5·6차 조정용 문 앞 덩어리. 머리 ≥ 2.05 덩어리는 중앙값 ≥ 1.9 가 84% (2950/3523),
+    //         사람(머리 < 2.05)은 중앙값 대부분 1.2~1.6, 사람과 문짝이 붙은 덩어리도 중앙값 ≤ 1.5 라 남음
+    bool door_leaf = false;
+    float leaf_ztop = 2.05f;
+    float leaf_zp50 = 1.90f;
+    float leaf_zp10 = 1.40f;
+    float leaf_x = 0.60f;
+    float leaf_y_min = -0.80f;
+    float leaf_y_max = 0.15f;
 
     static GhostFilterConfig fromConfig(const Config& cfg);
     bool isGhost(const Cluster& c) const;                   // 크기·위치 규칙
     bool isGhost(const Cluster& c, DoorState door) const;   // + HALL 문 규칙
+};
+
+// 문 상태 (2-1): 사람이 문을 가로질러 지나갔는지 보는 간단한 추적 (12/2)
+//   서 있는 사람 크기 덩어리를 프레임 사이 가까운 것끼리 이어 붙이고,
+//   한 줄이 cross_s 안에 캐빈 쪽(cy ≥ cabin_y)과 승강장 쪽(cy ≤ hall_y)에 모두 보이면 통과.
+//   승강장 쪽 관측은 문짝 면 대칭 위치(캐빈)에 덩어리가 없을 때만 셈 → 닫힌 문의 거울상 유령 제외.
+//   거울상 확인은 승강장 쪽에 있던 구간 전체로 봄 (hall_min_s 이상, 그중 real_ratio 이상이 대칭 위치 비어 있음).
+//   한 프레임씩 보면 붐빌 때 진짜 사람이 잠깐 빠지는 틈에 거울상이 진짜로 세어짐 (5차 S1-12_t07, 12/2)
+//   C 의 추적과는 별개 (문 판단에만 씀, ID 를 내보내지 않음)
+class PassageTracker {
+public:
+    // 이번 프레임 덩어리(유령 거르기 전)로 갱신. 통과가 확인된 프레임에 true
+    bool update(const std::vector<Cluster>& clusters, std::int64_t t_us, const DoorStateConfig& c);
+    // 문이 움직이는 동안 부름: 그 전 관측은 버림 (문이 열려 있을 때 쌓인 근거로 닫힌 뒤 OPEN 이 되지 않게)
+    void reset() { tracks_.clear(); }
+
+private:
+    struct Track {
+        float x = 0.0f, y = 0.0f;
+        std::int64_t last_us = 0;
+        bool cabin_seen = false;  std::int64_t cabin_us = 0;   // 마지막 캐빈 쪽 관측
+        // 지금(또는 마지막) 승강장 쪽 구간: 승강장 쪽 관측이 이어지는 동안
+        bool in_hall = false;                                  // 직전 관측이 승강장 쪽인지
+        int hall_obs = 0, hall_real = 0;                       // 구간 안 관측 수, 그중 거울상 아닌 수
+        std::int64_t hall_first_us = 0, hall_last_us = 0;      // 구간 처음·마지막 시각
+    };
+    std::vector<Track> tracks_;
 };
 
 // B → A: 프레임 하나의 처리 결과
@@ -141,6 +181,7 @@ private:
     PeakSplitter splitter_;     
     GhostFilterConfig ghost_;
     DoorStateEstimator door_est_;   // 프레임 사이 상태를 기억 → process 는 const 아님
+    PassageTracker passage_;        // 문 상태 (2-1) 사람 통과
     PipelineStats stats_;
 };
 

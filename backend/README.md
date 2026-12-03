@@ -1552,7 +1552,19 @@ C UNKNOWN으로, AUTO CLOSING은 C OPEN으로 전달합니다. D에는 가상 �
 `passengers`는 CONFIRMED 공개 Tracking ID와 x/y(m)의 전체 목록입니다. B cluster_id나 센서
 Target ID를 사용하지 않습니다. `state`는 C의 Phase(OUTSIDE, ENTERING, INSIDE, EXITING)이고,
 `safety_state`는 NORMAL일 때 null, 위험 상태일 때 FALL 또는 IMMOBILE입니다.
-LOST 이력은 C에서 유지하고 Snapshot에는 CONFIRMED 승객만 포함합니다. LOST 표시 정책은 후속 협의 대상입니다.
+기본 Snapshot은 CONFIRMED 승객만 전송합니다. Radar TCP에서 `--signal-config`와
+`--websocket`을 사용할 때 `--lost-display`를 추가하면 C가 표시 가능한 LOST도 전송합니다.
+가상 문 및 선택적 주기 발행에도 적용되며 Mock과 benchmark에서는 사용할 수 없습니다.
+
+LOST 항목에만 `lost: true`와 `display_alpha`(0~1 사이의 유한한 숫자)를 함께 추가합니다.
+좌표는 C의 예측값이며 공개 ID, Phase, Safety는 기존과 동일한 규칙으로 전달합니다.
+기존 승객 키와 Snapshot 최상위 다섯 필드는 유지됩니다. 잘못된 LOST 표시 항목은
+해당 항목만 제외합니다. Bridge와 Relay는 기존 형식과 새 필드 쌍을 모두 수용합니다.
+
+표시 상한은 마지막 매칭 이후 총 0.5초의 Radar 관측 시간입니다. 입력 정지 중 주기
+발행은 마지막 관측의 `timestamp_us`와 트랙을 재사용하므로 LOST 표시값도 유지될 수
+있습니다. 추적·안전·문 제어에는 영향을 주지 않습니다. D의 투명도, 인원 집계 및
+경보 처리를 검증한 뒤 기본 운영에서 활성화합니다.
 일반 Radar에서는 C의 전체 Safety, 경고와 자동 문 요청을 진단용 결과로만 유지합니다.
 Emulator의 자동 명령 적용 조건은 아래 가상 문 제어 절을 따릅니다.
 

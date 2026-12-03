@@ -147,10 +147,42 @@ namespace
         expect(reconnected.displayTracks(10, {track(8, std::numeric_limits<double>::quiet_NaN(),
             0, Safety::FALL)}).empty(), "invalid dangerous coordinate has no initial anchor");
     }
+    void optionalLostContract()
+    {
+        for (const bool stabilize : {false, true})
+        {
+            TrackingDemo demo;
+            if (stabilize) demo.enableDangerDisplayStabilization();
+            auto danger = track(1, 1, 2, Safety::FALL);
+            auto normal = track(2, 2, 4);
+            demo.displayTracks(0, {danger, normal});
+            danger.state = normal.state = TrackState::LOST;
+            danger.visible = normal.visible = true;
+            danger.lost = normal.lost = true;
+            danger.display_alpha = normal.display_alpha = 0.4f;
+            danger.x = normal.x = 9;
+            const auto rows = demo.displayTracks(200'000, {danger, normal});
+            const auto included = Json::parse(trackingSnapshot(200'000, rows, {}, "OPEN", {}, true));
+            const auto excluded = Json::parse(trackingSnapshot(200'000, rows, {}, "OPEN", {}, false));
+            expect(excluded["passengers"].empty(), "LOST disabled omits both tracks");
+            const auto& passengers = included["passengers"];
+            expect(passengers.size() == 2 && passengers[0]["lost"] == true &&
+                passengers[0]["display_alpha"].get<float>() == danger.display_alpha &&
+                passengers[0]["x"] == (stabilize ? 1 : 9) && passengers[1]["x"] == 9 &&
+                passengers[1]["display_alpha"].get<float>() == normal.display_alpha,
+                "LOST enabled preserves visibility and alpha while normal x stays exact");
+            danger.visible = normal.visible = false;
+            const auto expired = demo.displayTracks(600'000, {danger, normal});
+            expect(Json::parse(trackingSnapshot(600'000, expired, {}, "OPEN", {}, true))
+                ["passengers"].empty(), "expired LOST must never reappear");
+        }
+    }
+
 }
 
 int main()
 {
     independentPassengers();
     followMovement();
+    optionalLostContract();
 }

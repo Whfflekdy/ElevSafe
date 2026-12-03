@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$BackendExe, [Parameter(Mandatory)][string]$SignalConfig, [switch]$EmulatorDoorSim, [switch]$DoorArbitration, [switch]$AutoCycle, [switch]$PeriodicSnapshot, [switch]$PeriodicReconnect, [switch]$PeriodicIdle,
-    [ValidateSet('CLOSED','OPEN','UNKNOWN')][string]$SeedInitial)
+    [ValidateSet('CLOSED','OPEN','UNKNOWN')][string]$SeedInitial, [switch]$LostDisplay)
 $ErrorActionPreference = 'Stop'
 $BackendExe = (Resolve-Path -LiteralPath $BackendExe).Path
 $SignalConfig = (Resolve-Path -LiteralPath $SignalConfig).Path
@@ -80,6 +80,7 @@ try {
     if ($EmulatorDoorSim) { $arguments+=@('--emulator-door-sim','--radar-reconnect','--radar-reconnect-eof') }
     if ($AutoCycle) { $arguments+='--emulator-auto-cycle' }
     if ($PeriodicSnapshot) { $arguments+='--ws-periodic-snapshot' }
+    if ($LostDisplay) { $arguments+='--lost-display' }
     if ($PeriodicReconnect) { $arguments+=@('--radar-reconnect','--radar-reconnect-eof') }
     if ($PeriodicIdle) { $arguments+=@('--radar-reconnect','--radar-idle-timeout-ms','1800') }
     if ($SeedInitial) { $arguments+=@('--radar-reconnect','--radar-idle-timeout-ms','1500') }
@@ -718,7 +719,8 @@ try {
 
     $stage='radar.send'
     $clock=[Diagnostics.Stopwatch]::StartNew()
-    for ($i=0; $i -lt 64; $i++) {
+    $frameCount=if($LostDisplay){78}else{70}
+    for ($i=0; $i -lt $frameCount; $i++) {
         # Intentional 20Hz input pacing, not a socket-error retry or workaround.
         $wait=50*$i-$clock.Elapsed.TotalMilliseconds
         if ($wait -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling($wait)) }
@@ -727,7 +729,7 @@ try {
         $peer.GetStream().Write($bytes,0,$bytes.Length)
     }
     $stage='websocket.receive'
-    $samples=[Collections.Generic.List[object]]::new(); $sawTrack=$false; $sawEmptyAfterTrack=$false
+    $samples=[Collections.Generic.List[object]]::new(); $sawTrack=$false; $sawLost=$false; $sawEmptyAfterTrack=$false
     for ($i=0; $i -lt 100; $i++) {
         $cancel=[Threading.CancellationTokenSource]::new(700)
         try {
@@ -745,19 +747,31 @@ try {
             if ($json.passengers.Count -ne 1 -or $json.passengers[0].id -ne 1 -or
                 [Math]::Abs($json.passengers[0].x-0.25) -gt 0.01 -or [Math]::Abs($json.passengers[0].y-0.8) -gt 0.01 -or
                 $json.passengers[0].state -ne 'INSIDE' -or $null -ne $json.passengers[0].safety_state) { throw 'C track mapping mismatch' }
-            $sawTrack=$true
-        } elseif ($sawTrack) { $sawEmptyAfterTrack=$true }
+            if ($json.passengers[0].PSObject.Properties['lost']) {
+                if (-not $LostDisplay -or -not $sawTrack -or
+                    $json.passengers[0].lost -isnot [bool] -or -not $json.passengers[0].lost -or
+                    $null -eq $json.passengers[0].display_alpha -or
+                    $json.passengers[0].display_alpha -lt 0 -or $json.passengers[0].display_alpha -gt 1) {
+                    throw 'Invalid LOST snapshot'
+                }
+                $sawLost=$true
+            } else {
+                if ($json.passengers[0].PSObject.Properties['display_alpha']) { throw 'CONFIRMED has alpha' }
+                $sawTrack=$true
+            }
+        } elseif ($sawTrack -and (-not $LostDisplay -or $sawLost)) { $sawEmptyAfterTrack=$true }
         $samples.Add($json)
     }
     if ($samples.Count -lt 12 -or $samples.Count -gt 40 -or -not $sawTrack -or -not $sawEmptyAfterTrack) { throw 'Missing tracking, empty frame, or rate limit' }
+    if ($LostDisplay -and -not $sawLost) { throw 'No visible LOST between CONFIRMED and expired observation' }
     $meanUs=($samples[$samples.Count-1].timestamp_us-$samples[0].timestamp_us)/($samples.Count-1)
     if ($meanUs -lt 80000 -or $meanUs -gt 250000) { throw 'Publish interval outside bounded 20Hz fixture expectation' }
     $stage='backend.exit'; $peer.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)
     if (-not $child.WaitForExit(4000)) { throw 'Backend did not exit on EOF' }
     $text=[IO.File]::ReadAllText($stdout)+[IO.File]::ReadAllText($stderr)
-    if ($child.ExitCode -ne 0 -or $text -notmatch '\[tracking-demo\] session=1 frames=64 snapshots=\d+ exit=0') { throw "Backend result missing/failed: $($child.ExitCode)" }
+    if ($child.ExitCode -ne 0 -or $text -notmatch "\[tracking-demo\] session=1 frames=$frameCount snapshots=\d+ exit=0") { throw "Backend result missing/failed: $($child.ExitCode)" }
     if ($text -match '10014|Signal frame failed') { throw 'Backend processing/socket failure; no retry' }
-    Write-Host "PASS frames=64 inputTargetHz=20 snapshots=$($samples.Count) meanSourceIntervalUs=$meanUs clients=2 trackingID=1 emptyAfterTrack=true silence=true EOF=true ExitCode=$($child.ExitCode)"
+    Write-Host "PASS frames=$frameCount inputTargetHz=20 snapshots=$($samples.Count) meanSourceIntervalUs=$meanUs clients=2 trackingID=1 visibleLost=$sawLost emptyAfterTrack=true silence=true EOF=true ExitCode=$($child.ExitCode)"
 } catch {
     Write-Host "FAIL stage=$stage error=$($_.Exception.ToString()) logs=$logs"
     foreach($path in @($stdout,$stderr)) { if(Test-Path $path) { Write-Host (Read-LiveLog $path) } }
