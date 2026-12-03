@@ -165,7 +165,7 @@ const std::vector<Track>& TrackManager::update(const FrameDetections& fd) {
         for (int ti = 0; ti < (int)tracks_.size(); ++ti) {
             Track& t = tracks_[ti];
             if (track_to_det[ti] < 0) {
-                if (t.state == TrackState::TENTATIVE) { removed_.push_back(t); continue; }
+                if (t.state == TrackState::TENTATIVE && (!t.seen_non_door || t.time_since_update_s > 0.15)) { removed_.push_back(t); continue; }
                 if (t.state == TrackState::CONFIRMED && t.time_since_update_s > cfg_.lost_after_s)
                     t.state = TrackState::LOST;
             }
