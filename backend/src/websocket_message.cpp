@@ -22,6 +22,11 @@ namespace elevsafe
         }
     }
 
+    bool isDisplayAlpha(double value)
+    {
+        return std::isfinite(value) && value >= 0.0 && value <= 1.0;
+    }
+
     bool isSnapshot(std::string_view text)
     {
         const auto json = Json::parse(text, nullptr, false);
@@ -47,9 +52,17 @@ namespace elevsafe
                 || !(point["safety_state"].is_null() || oneOf(point["safety_state"], {"FALL", "IMMOBILE"}))
                 || (point.contains("label") && !point["label"].is_string()))
                 return false;
+            if (point.contains("lost") || point.contains("display_alpha"))
+            {
+                if (!point.contains("lost") || !point["lost"].is_boolean() || !point["lost"].get<bool>()
+                    || !point.contains("display_alpha") || !point["display_alpha"].is_number()
+                    || !isDisplayAlpha(point["display_alpha"].get<double>()))
+                    return false;
+            }
             for (const auto& item : point.items())
                 if (item.key() != "id" && item.key() != "x" && item.key() != "y" && item.key() != "state"
-                    && item.key() != "safety_state" && item.key() != "label")
+                    && item.key() != "safety_state" && item.key() != "label"
+                    && item.key() != "lost" && item.key() != "display_alpha")
                     return false;
         }
         return true;

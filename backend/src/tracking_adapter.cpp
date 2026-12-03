@@ -5,6 +5,7 @@
 #include <cmath>
 #include <ctime>
 #include <stdexcept>
+#include <utility>
 
 namespace elevsafe
 {
@@ -69,15 +70,16 @@ namespace elevsafe
     }
 
     std::string trackingSnapshot(const sp::PipelineResult& result,
-        const std::vector<TrackOutput>& tracks, std::chrono::system_clock::time_point publishedAt)
+        const std::vector<TrackOutput>& tracks, std::chrono::system_clock::time_point publishedAt,
+        bool includeLost)
     {
         return trackingSnapshot(result.timestamp_us, tracks, publishedAt,
-            sp::doorStateToString(result.estimated_door_state), std::nullopt);
+            sp::doorStateToString(result.estimated_door_state), std::nullopt, includeLost);
     }
 
     std::string trackingSnapshot(std::int64_t timestampUs, const std::vector<TrackOutput>& tracks,
         std::chrono::system_clock::time_point publishedAt, std::string_view doorState,
-        std::optional<std::string_view> doorCommand)
+        std::optional<std::string_view> doorCommand, bool includeLost)
     {
         const auto seconds = std::chrono::system_clock::to_time_t(publishedAt);
         std::tm utc{};
@@ -92,11 +94,22 @@ namespace elevsafe
         auto passengers = nlohmann::json::array();
         for (const auto& track : tracks)
         {
-            if (track.state != TrackState::CONFIRMED) continue;
-            passengers.push_back({{"id", track.id}, {"x", track.x}, {"y", track.y},
+            const bool lost = includeLost && track.state == TrackState::LOST && track.lost && track.visible;
+            if (track.state != TrackState::CONFIRMED && !lost) continue;
+            if (lost && (track.id < 0 || !std::isfinite(track.x) || !std::isfinite(track.y)
+                || !isDisplayAlpha(track.display_alpha) || std::string_view(toString(track.phase)) == "?"
+                || std::string_view(toString(track.safety)) == "?"))
+                continue;
+            nlohmann::json passenger = {{"id", track.id}, {"x", track.x}, {"y", track.y},
                 {"state", toString(track.phase)},
                 {"safety_state", track.safety == Safety::NORMAL ? nlohmann::json(nullptr)
-                    : nlohmann::json(toString(track.safety))}});
+                    : nlohmann::json(toString(track.safety))}};
+            if (lost)
+            {
+                passenger["lost"] = true;
+                passenger["display_alpha"] = track.display_alpha;
+            }
+            passengers.push_back(std::move(passenger));
         }
         const auto text = nlohmann::json({{"timestamp", timestamp},
             {"timestamp_us", timestampUs}, {"door_state", doorState},
@@ -110,7 +123,7 @@ namespace elevsafe
     {
         const auto observation = observe(result);
         if (lastPublish_ && now - *lastPublish_ < publishPeriod) return std::nullopt;
-        const auto snapshot = trackingSnapshot(result, observation.tracks, publishedAt);
+        const auto snapshot = trackingSnapshot(result, observation.tracks, publishedAt, includeLost_);
         lastPublish_ = now;
         return snapshot; // No timer emits old data when Radar input stops.
     }

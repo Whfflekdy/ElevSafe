@@ -25,7 +25,7 @@ namespace elevsafe
     {
         if (!due_ || now < *due_) return std::nullopt;
         auto text = trackingSnapshot(timestampUs_, tracks_, publishedAt, doorState_,
-            applied_ ? std::optional<std::string_view>(*applied_) : std::nullopt);
+            applied_ ? std::optional<std::string_view>(*applied_) : std::nullopt, includeLost_);
         applied_.reset();
         due_ = now + TrackingDemo::publishPeriod;
         return text;
@@ -38,8 +38,8 @@ namespace elevsafe
         tracks_.clear();
     }
 
-    PeriodicRadarPublisher::PeriodicRadarPublisher(WebSocketServer& server)
-        : server_(server), worker_([this] { run(); }) {}
+    PeriodicRadarPublisher::PeriodicRadarPublisher(WebSocketServer& server, bool includeLost)
+        : server_(server), schedule_(includeLost), worker_([this] { run(); }) {}
 
     PeriodicRadarPublisher::~PeriodicRadarPublisher()
     {

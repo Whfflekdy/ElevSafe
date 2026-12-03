@@ -18,6 +18,8 @@ namespace elevsafe
         using Clock = TrackingDemo::Clock;
         using Time = Clock::time_point;
 
+        explicit RadarSnapshotSchedule(bool includeLost = false) : includeLost_(includeLost) {}
+
         void observe(std::int64_t timestampUs, std::vector<TrackOutput> tracks,
             std::string_view doorState, std::optional<std::string_view> applied, Time now);
         void updateDoor(std::string_view doorState, std::optional<std::string_view> applied);
@@ -26,6 +28,7 @@ namespace elevsafe
         void end();
 
     private:
+        bool includeLost_;
         std::optional<Time> due_;
         std::int64_t timestampUs_ = 0;
         std::vector<TrackOutput> tracks_;
@@ -43,7 +46,7 @@ namespace elevsafe
             std::int64_t meanIntervalUs = 0;
         };
 
-        explicit PeriodicRadarPublisher(WebSocketServer& server);
+        explicit PeriodicRadarPublisher(WebSocketServer& server, bool includeLost = false);
         ~PeriodicRadarPublisher();
         void observe(std::int64_t timestampUs, std::vector<TrackOutput> tracks,
             std::string_view doorState, std::optional<std::string_view> applied = std::nullopt);
