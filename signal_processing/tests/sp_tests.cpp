@@ -398,6 +398,25 @@ void testDoorPassage() {
     }
 }
 
+// 문짝 규칙 (12/2): 문 앞 머리 2.05 이상 + 높이 중앙값 1.9 이상만 문짝
+void testGhostDoorLeaf() {
+    GhostFilterConfig g;
+    g.enabled = true;
+    Cluster leaf;  leaf.cx = 0.2f; leaf.cy = -0.38f; leaf.z_top = 2.09f; leaf.z_p50 = 2.0f; leaf.z_p10 = 1.8f;
+    leaf.num_points = 250;
+    Cluster merged = leaf;  merged.z_p50 = 1.42f;                  // 사람과 문짝이 붙음 → 남김
+    Cluster merged2 = leaf; merged2.z_p10 = 1.05f;                 // 문짝 점이 더 많아도 다리 점이 있으면 남김
+    Cluster tall = leaf;    tall.z_top = 1.95f; tall.z_p50 = 1.6f;  // 키 큰 사람 → 남김
+    Cluster far = leaf;     far.cy = 1.0f;                          // 문 앞이 아님 → 남김
+    EXPECT(!g.isGhost(leaf));             // 꺼져 있으면 그대로
+    g.door_leaf = true;
+    EXPECT(g.isGhost(leaf));
+    EXPECT(!g.isGhost(merged));
+    EXPECT(!g.isGhost(merged2));
+    EXPECT(!g.isGhost(tall));
+    EXPECT(!g.isGhost(far));
+}
+
 void run(const char* name, void (*fn)()) {
     const int before = g_failed;
     fn();
@@ -422,5 +441,6 @@ int main() {
     run("문 상태: 시작 상태·재연결 이어받기", testDoorMotionInitialAndSeed);
     run("유령 거르기: 크기·위치·HALL 문·문턱 띠", testGhostFilter);
     run("문 상태: 사람 통과로 열림 바로잡기", testDoorPassage);
+    run("유령 거르기: 문짝 (머리·높이 중앙값)", testGhostDoorLeaf);
     return g_failed == 0 ? 0 : 1;
 }
