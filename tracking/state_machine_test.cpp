@@ -106,17 +106,17 @@ int main() {
     o = step(sm, t, DoorState::OPEN, {P(1, Zone::CABIN, 0.5f, 1.7f)});
     CHECK(o.door_command == DoorCommand::NONE);
   }
-  { // 10) 낙상 승객이 추적에서 끊겨도 5초까지는 FALL 유지, 이후 정리. 일반 승객은 2초
+  { // 10) 낙상 승객이 추적에서 끊겨도 12초까지는 FALL 유지, 이후 정리. 일반 승객은 2초
     StateMachine sm; double t = 0; Output o;
     for (int i = 0; i < 25; ++i, t += dt) o = step(sm, t, DoorState::CLOSED, {P(1, Zone::CABIN, 0.6f, 1.7f)});
     for (int i = 0; i < 5; ++i, t += dt) o = step(sm, t, DoorState::CLOSED, {P(1, Zone::CABIN, 0.6f, 1.7f - 0.28f * (i + 1))});
     for (int i = 0; i < 10; ++i, t += dt) o = step(sm, t, DoorState::CLOSED, {P(1, Zone::CABIN, 0.6f, 0.3f)});
     CHECK(o.safety_state == Safety::FALL);
-    for (int i = 0; i < 45; ++i, t += dt) o = step(sm, t, DoorState::CLOSED, {});
-    CHECK(o.safety_state == Safety::FALL);                // 약 4.5초 끊김: 아직 유지
+    for (int i = 0; i < 115; ++i, t += dt) o = step(sm, t, DoorState::CLOSED, {});
+    CHECK(o.safety_state == Safety::FALL);                // 약 11.5초 끊김: 아직 유지
     CHECK(!o.tracks.empty() && o.tracks[0].safety == Safety::FALL);
     for (int i = 0; i < 10; ++i, t += dt) o = step(sm, t, DoorState::CLOSED, {});
-    CHECK(o.tracks.empty() && o.safety_state == Safety::NORMAL);   // 5초 넘으면 정리
+    CHECK(o.tracks.empty() && o.safety_state == Safety::NORMAL);   // 12초 넘으면 정리
   }
   { // 11) 끊겼다가 같은 ID 로 돌아오면 FALL 상태 이어짐
     StateMachine sm; double t = 0; Output o;

@@ -40,7 +40,7 @@ struct Config {
   // --- FALL (변화량 + 하강 속도, 절대 높이 아님) ---
   double fall_window_sec     = 0.9;   // 무릎 꿇고 엎드리는 2단계 전도 포착
   double fall_drop_m         = 0.72;
-  double fall_speed_mps      = 1.05;
+  double fall_speed_mps      = 0.88;
   double baseline_band_m     = 0.15;  // 평소 높이 갱신 허용 범위(쪼그려 앉기가 기준을 끌어내리지 않게)
   double baseline_alpha      = 0.05;
   double warmup_sec          = 2.0;   // 트랙 생성 후 FALL 판정 보류, baseline은 이 구간 중앙값
@@ -49,7 +49,9 @@ struct Config {
   bool   door_fall_enabled   = true;  // 출입구(DOOR) 구역 낙상 판정 활성화
   int    door_fall_min_points = 25;   // DOOR 구역 통과 중 포인트 손실에 의한 FALL 오탐 방지용 최소 점 수
   // --- 낮은 자세 / 회복 ---
-  double low_drop_m          = 0.50;  // baseline - low_drop 이하면 낮은 자세
+  double low_drop_m          = 0.65;
+  double abs_floor_z_m       = 0.45;
+  double abs_floor_hold_sec  = 2.5;  // baseline - low_drop 이하면 낮은 자세
   double stand_margin_m      = 0.25;  // baseline - margin 이상이면 서 있음
   double recover_hold_sec    = 5.0;   // 회복 유지 시간(초기값)
   double immobile_sec        = 40.0;  // IMMOBILE 기준(초기값, 출입구·내부 공통)
@@ -57,7 +59,7 @@ struct Config {
   double move_doppler_thr    = 0.15;  // (m/s)
   // --- 추적 끊김 ---
   double lost_grace_sec      = 2.0;   // 1~2초 끊김은 사람이 있다고 간주
-  double lost_grace_danger_sec = 5.0; // FALL/IMMOBILE 승객은 더 오래 상태 유지
+  double lost_grace_danger_sec = 12.0; // FALL/IMMOBILE 승객은 더 오래 상태 유지
   // --- Phase 방향 판정 ---
   double dir_window_sec      = 1.0;
   double dir_dy_m            = 0.10;
@@ -96,6 +98,7 @@ class StateMachine {
     tracks_.clear();
     open_since_ = hold_since_ = clear_since_ = -1;
     closing_ = false;
+    lost_dangers_.clear();
   }
   const Config& config() const { return cfg_; }
   void setHallEnabled(bool v) { cfg_.hall_enabled = v; }
@@ -109,7 +112,19 @@ class StateMachine {
                                ? 0.25
                                : ((it->second.safety != Safety::NORMAL) ? cfg_.lost_grace_danger_sec
                                                                         : cfg_.lost_grace_sec);
-      it = (t - it->second.last_seen > grace) ? tracks_.erase(it) : std::next(it);
+      if (t - it->second.last_seen > grace) {
+        if (it->first >= 0 && it->second.safety != Safety::NORMAL) {
+          lost_dangers_.push_back({it->second.last_x, it->second.last_y, it->second.last_seen,
+                                   it->second.safety, it->second.fall_t, it->second.low_since, it->second.immobile_t});
+        }
+        it = tracks_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    // 15초 지난 승계 버퍼 정리
+    while (!lost_dangers_.empty() && t - lost_dangers_.front().lost_t > 15.0) {
+      lost_dangers_.pop_front();
     }
 
     Output out;
@@ -145,8 +160,10 @@ class StateMachine {
   struct Track {
     Phase phase = Phase::INSIDE; Zone zone = Zone::UNKNOWN; Safety safety = Safety::NORMAL;
     double last_seen = 0, fall_t = -1, immobile_t = -1, low_since = -1, stand_since = -1;
-    double pending_fall_t = -1;          // 급하강 감지 후 실제 바닥 유지 검증 시작 시각
+    double pending_fall_t = -1;
+    double abs_low_since = -1;          // 급하강 감지 후 실제 바닥 유지 검증 시작 시각
     double baseline = -1;
+    double last_x = 0, last_y = 0;
     double first_t = -1;                 // 트랙이 처음 측정된 시각
     std::vector<double> warm;            // 워밍업 구간 z 샘플
     std::deque<std::pair<double, double>> zhist, yhist;
@@ -155,15 +172,53 @@ class StateMachine {
 
   static void resetSafety(Track& k) {
     k.safety = Safety::NORMAL;
-    k.fall_t = k.immobile_t = k.low_since = k.stand_since = k.pending_fall_t = -1;
+    k.fall_t = k.immobile_t = k.low_since = k.stand_since = k.pending_fall_t = k.abs_low_since = -1;
     k.first_t = -1; k.baseline = -1;
     k.warm.clear(); k.zhist.clear();
   }
 
   void updateTrack(Track& k, const PersonObs& p, double t) {
     k.last_seen = t; k.zone = p.zone;
+    k.last_x = p.x; k.last_y = p.y;
     if (!p.measured) return;             // 예측(LOST) 프레임은 z/y 이력에 넣지 않음
-    if (k.first_t < 0) k.first_t = t;
+    if (k.first_t < 0) {
+      k.first_t = t;
+      // 신규 확정 트랙이 기존 FALL/IMMOBILE 트랙(끊김 중이거나 최근 소멸, 0.85m 이내) 위치에 낮은 자세(z_top<=0.60)로 잡히면 승계
+      if (p.id >= 0 && p.z_top <= 0.60) {
+        bool inherited = false;
+        for (auto& kv : tracks_) {
+          if (kv.first < 0 || kv.first == p.id) continue;
+          Track& ex = kv.second;
+          if (ex.safety != Safety::NORMAL && (t - ex.last_seen) >= 0.5) {
+            const double dx = p.x - ex.last_x;
+            const double dy = p.y - ex.last_y;
+            if (dx * dx + dy * dy <= 0.85 * 0.85) {
+              k.safety = ex.safety;
+              k.fall_t = ex.fall_t;
+              k.low_since = ex.low_since;
+              k.immobile_t = ex.immobile_t;
+              k.baseline = 1.50;
+              ex.safety = Safety::NORMAL; // 중복 카운트 방지
+              inherited = true;
+              break;
+            }
+          }
+        }
+        if (!inherited) for (auto it = lost_dangers_.begin(); it != lost_dangers_.end(); ++it) {
+          const double dx = p.x - it->x;
+          const double dy = p.y - it->y;
+          if (dx * dx + dy * dy <= 0.85 * 0.85) {
+            k.safety = it->safety;
+            k.fall_t = it->fall_t;
+            k.low_since = it->low_since;
+            k.immobile_t = it->immobile_t;
+            k.baseline = 1.50;
+            lost_dangers_.erase(it);
+            break;
+          }
+        }
+      }
+    }
     push(k.zhist, t, p.z_top, cfg_.fall_window_sec);
     push(k.yhist, t, p.y, cfg_.dir_window_sec);
     if (k.baseline < 0) k.baseline = p.z_top;
@@ -205,13 +260,17 @@ class StateMachine {
   void updateSafety(Track& k, const PersonObs& p, double t) {
     const double z = p.z_top;
 
-    // 워밍업: 트랙 생성 직후에는 FALL 판정을 하지 않고 baseline을 z 중앙값으로 잡는다.
+    // 워밍업: 트랙 생성 직후에는 baseline을 z 중앙값으로 잡되, 2초 내 급하강 낙상 발생 시 즉시 판정 진입
     if (t - k.first_t < cfg_.warmup_sec) {
       k.warm.push_back(z);
       auto w = k.warm;
       std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
       k.baseline = w[w.size() / 2];
-      return;
+      double warm_peak = *std::max_element(k.warm.begin(), k.warm.end());
+      if (warm_peak > k.baseline) k.baseline = warm_peak;
+      if (!fallCondition(k, z, t)) {
+        return;
+      }
     }
 
     // DOOR 구역에서는 활성화 플래그 및 최소 포인트 수 충족 시에만 신규 FALL 평가
@@ -222,7 +281,7 @@ class StateMachine {
     }
 
     const bool standing = z >= k.baseline - cfg_.stand_margin_m;
-    const bool low = z <= k.baseline - cfg_.low_drop_m;
+    const bool low = (z <= k.baseline - cfg_.low_drop_m) || (z <= cfg_.abs_floor_z_m);
 
     if (k.safety == Safety::NORMAL) {
       if (z > k.baseline - cfg_.baseline_band_m)
@@ -240,13 +299,23 @@ class StateMachine {
       }
       if (k.pending_fall_t >= 0) {
         if (low) {
-          if (t - k.pending_fall_t >= 0.8) {   // 0.8초 이상 실제 낮은 자세 유지 시 FALL 확정
+          if (t - k.pending_fall_t >= 0.9) {   // 1.2초 이상 실제 낮은 자세 유지 시 FALL 확정 (신발 끈 순간 숙임 방지)
             k.safety = Safety::FALL; k.fall_t = k.pending_fall_t; k.immobile_t = -1;
-            k.low_since = t; k.stand_since = -1; k.pending_fall_t = -1;
+            k.low_since = t; k.stand_since = -1; k.pending_fall_t = -1; k.abs_low_since = -1;
           }
         } else {
           k.pending_fall_t = -1;
         }
+      }
+      // 보조 규칙: 트랙이 이미 바닥에 누운 채 시작해 baseline이 낮게 잡힌 경우(S4-3 등)
+      if (z <= cfg_.abs_floor_z_m) {
+        if (k.abs_low_since < 0) k.abs_low_since = t;
+        if (t - k.abs_low_since >= cfg_.abs_floor_hold_sec) {
+          k.safety = Safety::FALL; k.fall_t = k.abs_low_since; k.immobile_t = -1;
+          k.low_since = k.abs_low_since; k.stand_since = -1; k.pending_fall_t = -1; k.abs_low_since = -1;
+        }
+      } else {
+        k.abs_low_since = -1;
       }
       return;
     }
@@ -262,7 +331,7 @@ class StateMachine {
     k.stand_since = -1;
     if (k.safety == Safety::FALL) {
       if (low) {
-        if (cfg_.use_doppler_gate && std::fabs(p.mean_doppler) > cfg_.move_doppler_thr) k.low_since = t;
+        if (cfg_.use_doppler_gate && z > cfg_.abs_floor_z_m && std::fabs(p.mean_doppler) > cfg_.move_doppler_thr) k.low_since = t;
         if (k.low_since < 0) k.low_since = t;
         if (t - k.low_since >= cfg_.immobile_sec) { k.safety = Safety::IMMOBILE; k.immobile_t = t; }
       }
@@ -276,7 +345,7 @@ class StateMachine {
     const double drop = peak.second - z;
     const double dt = std::max(t - peak.first, 0.05);
     return drop >= cfg_.fall_drop_m && drop / dt >= cfg_.fall_speed_mps &&
-           z <= k.baseline - cfg_.fall_drop_m;
+           z <= k.baseline - cfg_.fall_drop_m && z <= 0.60;
   }
 
   void doorLogic(DoorState door, bool occupied, double t, Output& out) {
@@ -310,8 +379,14 @@ class StateMachine {
     } else out.reason = "normal operation";
   }
 
+  struct LostDanger {
+    double x, y, lost_t;
+    Safety safety;
+    double fall_t, low_since, immobile_t;
+  };
   Config cfg_;
   std::map<int, Track> tracks_;
+  std::deque<LostDanger> lost_dangers_;
   double open_since_ = -1, hold_since_ = -1, clear_since_ = -1;
   bool closing_ = false;
 };

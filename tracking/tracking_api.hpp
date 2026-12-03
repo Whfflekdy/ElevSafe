@@ -147,7 +147,7 @@ private:
         const bool filter_hall = !sm_.config().hall_enabled;
         bool need_filter = false;
         for (const Detection& d : fd.detections) {
-            if ((filter_hall && d.zone == elevsafe::DetZone::HALL) || d.n_points < min_points_) {
+            if ((filter_hall && d.zone == elevsafe::DetZone::HALL) || d.n_points < min_points_ || (d.z_top > 2.05 && d.cy <= -0.15)) {
                 need_filter = true;
                 break;
             }
@@ -158,7 +158,7 @@ private:
             f.timestamp_us = fd.timestamp_us;
             for (const Detection& d : fd.detections) {
                 if (filter_hall && d.zone == elevsafe::DetZone::HALL) continue;
-                if (d.n_points < min_points_) continue;
+                if (d.n_points < min_points_ || (d.z_top > 2.05 && d.cy <= -0.15)) continue;
                 f.detections.push_back(d);
             }
             return tm_.update(f);
