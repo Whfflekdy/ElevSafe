@@ -125,12 +125,58 @@ static void testReset() {
     CHECK(r.tracks.empty() && r.safety_state == Safety::NORMAL && e.manager().confirmedIdCount() == 0, "리셋 후 트랙/상태/ID 카운터 초기화");
 }
 
+// 6) 화면 표시 유예: 문 닫힘 + 캐빈·문턱 승객은 5초까지 흐리게 표시, 그 밖은 0.5초
+static void testDisplayGrace() {
+    std::printf("[6] LOST 화면 표시 유예\n");
+    auto lostAfter = [](DoorState door, DetZone last_zone, int empty_frames) {
+        TrackingEngine e;
+        FrameResult r; int f = 0;
+        for (int i = 0; i < 30; ++i, ++f) r = e.processFrame(frame(f, {det(0, 0.6, 1.7, DetZone::CABIN)}), door);
+        for (int i = 0; i < 3; ++i, ++f) r = e.processFrame(frame(f, {det(0, 0.6, 1.7, last_zone)}), door);
+        const int id = r.tracks.empty() ? -1 : r.tracks[0].id;
+        for (int i = 0; i < empty_frames; ++i, ++f) r = e.processFrame(frame(f, {}), door);
+        return std::pair<FrameResult, int>(r, id);
+    };
+    {   // 문 닫힘 + 캐빈: 3초 끊겨도 표시, 흐려짐
+        auto [r, id] = lostAfter(DoorState::CLOSED, DetZone::CABIN, 30);
+        const TrackOutput* t = find(r, id);
+        CHECK(t && t->lost && t->visible && t->display_alpha < 1.0f && t->display_alpha > 0.3f,
+              "문 닫힘 + 캐빈: 3초 끊겨도 흐리게 표시");
+    }
+    {   // 문 닫힘 + 캐빈: 4.8초까지 표시
+        auto [r, id] = lostAfter(DoorState::CLOSED, DetZone::CABIN, 48);
+        const TrackOutput* t = find(r, id);
+        CHECK(t && t->lost && t->visible, "문 닫힘 + 캐빈: 4.8초까지 표시");
+    }
+    {   // 문 열림: 1초면 숨김 (나갈 수 있으니 0.5초 그대로)
+        auto [r, id] = lostAfter(DoorState::OPEN, DetZone::CABIN, 10);
+        const TrackOutput* t = find(r, id);
+        CHECK(t && t->lost && !t->visible, "문 열림 + 캐빈: 1초 끊기면 숨김");
+    }
+    {   // 문이 닫혀 있으면 문턱(DOOR) 구역도 캐빈 안: 3초 끊겨도 표시
+        auto [r, id] = lostAfter(DoorState::CLOSED, DetZone::DOOR, 30);
+        const TrackOutput* t = find(r, id);
+        CHECK(t && t->lost && t->visible, "문 닫힘 + 마지막 DOOR: 3초 끊겨도 표시");
+    }
+    {   // 문 열림 + 마지막 DOOR: 나갈 수 있으니 0.5초
+        auto [r, id] = lostAfter(DoorState::OPEN, DetZone::DOOR, 10);
+        const TrackOutput* t = find(r, id);
+        CHECK(t && t->lost && !t->visible, "문 열림 + 마지막 DOOR: 1초 끊기면 숨김");
+    }
+    {   // 문 상태 모름: 0.5초
+        auto [r, id] = lostAfter(DoorState::UNKNOWN, DetZone::CABIN, 10);
+        const TrackOutput* t = find(r, id);
+        CHECK(t && t->lost && !t->visible, "문 상태 UNKNOWN: 1초 끊기면 숨김");
+    }
+}
+
 int main() {
     testHallFilter();
     testEnterAndClose();
     testFallImmobile();
     testLostDuringFall();
     testReset();
+    testDisplayGrace();
     std::printf(g_fail ? "\n실패 %d건\n" : "\n전부 통과\n", g_fail);
     return g_fail ? 1 : 0;
 }
