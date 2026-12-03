@@ -43,7 +43,7 @@ PipelineResult SignalPipeline::process(const FrameData& frame, const FrameContex
     transform_.apply(pts);     // 센서 좌표 → 엘리베이터 좌표
 
     // 문 상태 추정: ROI 가 문 너머 점을 지우기 전에
-    const DoorState ds = door_est_.update(pts);
+    DoorState ds = door_est_.update(pts);
 
     // ROI
     ROIStats rs;
@@ -90,6 +90,15 @@ PipelineResult SignalPipeline::process(const FrameData& frame, const FrameContex
     r.timestamp_us = frame.timestamp_us;
     r.clusters = summarize(kept, sr);          // kept 를 넘기기 전에 요약부터!
 
+    // 문 상태 (2-1): 사람이 문을 가로질러 지나갔으면 문은 열려 있음.
+    // 유령 거르기(HALL 문 규칙)가 바뀐 상태를 쓰도록 그 전에, 거르기 전 덩어리로 봄
+    //   문이 움직이는 동안은 추적을 비움 → 닫힌 뒤에는 닫힌 뒤의 관측만으로 판단
+    if (door_est_.config().passage_enabled) {
+        if (door_est_.moving()) passage_.reset();
+        else if (passage_.update(r.clusters, frame.timestamp_us, door_est_.config()))
+            ds = door_est_.markPassage();
+    }
+
     // 유령 거르기: 걸린 덩어리는 결과에서 빼고, 그 점은 노이즈(-1)로 표시
     if (ghost_.enabled) {
         std::vector<char> drop(static_cast<std::size_t>(sr.num_clusters), 0);
@@ -113,6 +122,91 @@ PipelineResult SignalPipeline::process(const FrameData& frame, const FrameContex
     // 오프라인용 점 출력 (요약이 끝났으니 이제 넘겨도 됨)
     if (processed_points != nullptr) *processed_points = std::move(kept);
     return r;
+}
+
+// ---------------------------------------------------------------------------
+// 문 상태 (2-1): 사람 통과 추적
+// ---------------------------------------------------------------------------
+bool PassageTracker::update(const std::vector<Cluster>& clusters, std::int64_t t_us,
+                            const DoorStateConfig& c) {
+    const auto us = [](float s) { return static_cast<std::int64_t>(s * 1e6f); };
+
+    // 1. 오래 안 보인 줄 지우기
+    tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(),
+                      [&](const Track& t) { return t_us - t.last_us > us(c.passage_max_gap_s); }),
+                  tracks_.end());
+
+    // 2. 이번 프레임 후보: 서 있는 사람 크기, 문 폭 근처
+    std::vector<const Cluster*> cand;
+    for (const Cluster& k : clusters)
+        if (k.num_points >= c.passage_min_points && k.z_top >= c.passage_min_ztop &&
+            std::fabs(k.cx) <= c.passage_x)
+            cand.push_back(&k);
+
+    // 거울상 확인: 문짝 면 대칭 위치(캐빈 쪽)에 덩어리가 있으면 이 승강장 덩어리는 거울상일 수 있음
+    const auto mirrored = [&](const Cluster& h) {
+        const float my = 2.0f * c.passage_mirror_y - h.cy;
+        for (const Cluster& k : clusters) {
+            if (&k == &h || k.num_points < c.passage_mirror_min_points) continue;
+            if (std::hypot(k.cx - h.cx, k.cy - my) <= c.passage_mirror_r) return true;
+        }
+        return false;
+    };
+
+    // 3. 가까운 줄에 잇기 (가까운 쌍부터, 한 줄에 하나)
+    std::vector<char> used_t(tracks_.size(), 0), used_c(cand.size(), 0);
+    struct Pair { float d; std::size_t ti, ci; };
+    std::vector<Pair> pairs;
+    for (std::size_t ti = 0; ti < tracks_.size(); ++ti)
+        for (std::size_t ci = 0; ci < cand.size(); ++ci) {
+            const float d = std::hypot(cand[ci]->cx - tracks_[ti].x, cand[ci]->cy - tracks_[ti].y);
+            if (d <= c.passage_gate) pairs.push_back({d, ti, ci});
+        }
+    std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.d < b.d; });
+    std::vector<std::pair<std::size_t, std::size_t>> links;
+    for (const Pair& p : pairs) {
+        if (used_t[p.ti] || used_c[p.ci]) continue;
+        used_t[p.ti] = used_c[p.ci] = 1;
+        links.push_back({p.ti, p.ci});
+    }
+    for (std::size_t ci = 0; ci < cand.size(); ++ci)
+        if (!used_c[ci]) {
+            tracks_.push_back(Track{});
+            links.push_back({tracks_.size() - 1, ci});
+        }
+
+    // 4. 관측 기록, 통과 확인
+    bool passed = false;
+    for (const auto& [ti, ci] : links) {
+        Track& t = tracks_[ti];
+        const Cluster& k = *cand[ci];
+        t.x = k.cx; t.y = k.cy; t.last_us = t_us;
+        if (k.cy >= c.passage_cabin_y) { t.cabin_seen = true; t.cabin_us = t_us; }
+        if (k.cy <= c.passage_hall_y) {
+            if (!t.in_hall) {                              // 새 승강장 구간 시작
+                t.in_hall = true;
+                t.hall_obs = t.hall_real = 0;
+                t.hall_first_us = t_us;
+            }
+            ++t.hall_obs;
+            if (!mirrored(k)) ++t.hall_real;
+            t.hall_last_us = t_us;
+        } else {
+            t.in_hall = false;                             // 구간은 끝나도 기록은 남김 (승강장 → 캐빈 탑승)
+        }
+        if (!t.cabin_seen || t.hall_obs == 0) continue;
+        // 캐빈 쪽 관측과 승강장 구간 사이 시간 (하차: 캐빈이 먼저, 탑승: 승강장이 먼저)
+        const std::int64_t gap = t.cabin_us < t.hall_first_us ? t.hall_first_us - t.cabin_us
+                               : t.cabin_us > t.hall_last_us  ? t.cabin_us - t.hall_last_us : 0;
+        const bool long_enough = t.hall_last_us - t.hall_first_us >= us(c.passage_hall_min_s);
+        const bool real = t.hall_real >= c.passage_hall_frames &&
+                          static_cast<float>(t.hall_real) >= c.passage_real_ratio * static_cast<float>(t.hall_obs);
+        if (long_enough && real && gap <= us(c.passage_cross_s)) {
+            passed = true;
+            t.cabin_seen = false;  t.in_hall = false;  t.hall_obs = t.hall_real = 0;   // 한 번 알린 뒤 처음부터
+        }
+    }
+    return passed;
 }
 
 // ---------------------------------------------------------------------------
