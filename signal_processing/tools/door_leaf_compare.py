@@ -1,10 +1,10 @@
 """
-leaf_compare.py  (확인용)
-문짝 규칙(ghost_filter.door_leaf)을 끔/켬으로 B → C(tracking_offline) 까지 돌려 장면마다 비교한다.
+door_leaf_compare.py
+문짝 규칙(ghost_filter.door_leaf)을 끔(= 0 명시)/켬(= 1 명시)으로 B → C(tracking_offline) 까지 돌려 장면마다 비교한다.
   ID      : 확정된 ID 수
   문짝형  : 확정 ID 중 높이 중앙값 ≥ 1.85 m, 3초 이하 (문짝 유령으로 보이는 것)
   FALL/IMM: FALL·IMMOBILE 이 한 번이라도 난 ID 수
-평가용(EV_)은 뺀다. 실행 (signal_processing 폴더): python3 ~/Downloads/leaf_compare.py
+평가용(EV_)은 뺀다. 실행 (signal_processing 폴더): python3 tools/door_leaf_compare.py
 """
 import csv
 import glob
@@ -48,17 +48,21 @@ with tempfile.TemporaryDirectory() as tmp:
         if not os.path.exists(cfg):
             continue
         text = open(cfg).read()
-        fd, on_cfg = tempfile.mkstemp(suffix=".cfg", prefix="_leaf_tmp_", dir=os.path.dirname(cfg))
-        with os.fdopen(fd, "w") as f:
-            f.write(text + "\n# leaf_compare.py 임시\nghost_filter.door_leaf = 1\n")
+        tmp_cfgs = {}
+        for tag, value in (("off", 0), ("on", 1)):
+            # cfg 에 이미 door_leaf 가 있어도 마지막 줄이 이기므로 끔/켬을 명시적으로 붙인다
+            fd, path = tempfile.mkstemp(suffix=".cfg", prefix="_leaf_tmp_", dir=os.path.dirname(cfg))
+            with os.fdopen(fd, "w") as f:
+                f.write(text + f"\n# door_leaf_compare.py 임시\nghost_filter.door_leaf = {value}\n")
+            tmp_cfgs[tag] = path
         try:
             files = [p for p in sorted(glob.glob(os.path.join(raw, "*.csv")))
                      if not os.path.basename(p).startswith("EV_")]
             for i, inp in enumerate(files, 1):
                 name = os.path.splitext(os.path.basename(inp))[0]
                 print(f"\r{os.path.basename(raw)} {i}/{len(files)} {name:24s}", end="", flush=True)
-                off = bc(cfg, inp, tmp, "off")
-                on = bc(on_cfg, inp, tmp, "on")
+                off = bc(tmp_cfgs["off"], inp, tmp, "off")
+                on = bc(tmp_cfgs["on"], inp, tmp, "on")
                 n += 1
                 for k in range(4):
                     tot["off"][k] += off[k]
@@ -66,7 +70,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 if off != on:
                     changed.append((os.path.basename(raw), name, off, on))
         finally:
-            os.remove(on_cfg)
+            for path in tmp_cfgs.values():
+                os.remove(path)
 
 print(f"\r전체 {n}개 장면 (EV 제외)" + " " * 40)
 print(f"  확정 ID   {tot['off'][0]} → {tot['on'][0]}")
