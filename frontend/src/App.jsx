@@ -106,10 +106,10 @@ function FloorPlan({ doorState, children }) {
       speed = remainingCm > 0 ? -CLOSE_SPEED : 0;
       duration = remainingCm / CLOSE_SPEED;
     } else if (doorState === 'OPEN') {
-      targetCm = HALF_DOOR_CM; // 덜 열렸어도 백엔드 OPEN 확정 시 즉시 동기화
+      targetCm = HALF_DOOR_CM; // 덜 열렸어도 백엔드 OPEN 확정 시 즉시 완전 열림 동기화
     } else {
       // CLOSED 또는 UNKNOWN
-      targetCm = 0;            // 덜 닫혔어도 백엔드 CLOSED 확정 시 즉시 동기화
+      targetCm = 0;            // 덜 닫혔어도 백엔드 CLOSED 확정 시 즉시 완전 닫힘 동기화
     }
 
     doorAnimRef.current = {
@@ -122,7 +122,15 @@ function FloorPlan({ doorState, children }) {
     };
   }
 
-  const inlineTransition = `transform ${doorAnimRef.current.duration.toFixed(3)}s linear`;
+  const { duration, targetCm } = doorAnimRef.current;
+  // OPEN / CLOSED / UNKNOWN 확정 시에는 애니메이션 없이 즉시 목표 위치로 고정
+  const isMoving = doorState === 'OPENING' || doorState === 'CLOSING';
+  const inlineTransition = isMoving && duration > 0
+    ? `transform ${duration.toFixed(3)}s linear`
+    : 'none';
+
+  // 열림 비율(0 ~ 1): 0이면 완전 닫힘, 1이면 완전 열림
+  const openRatio = targetCm / HALF_DOOR_CM;
   const isDoorOpen = doorState === 'OPEN' || doorState === 'OPENING';
 
   return (
@@ -161,10 +169,22 @@ function FloorPlan({ doorState, children }) {
           height: CONFIG_CM.DOOR_THICKNESS * SCALE,
         }}
       >
-        <div className="plan-door plan-door-left" style={{ transition: inlineTransition }}>
+        <div
+          className="plan-door plan-door-left"
+          style={{
+            transition: inlineTransition,
+            transform: `translateX(-${openRatio * 100}%)`,
+          }}
+        >
           {doorState === 'UNKNOWN' && '문 상태'}
         </div>
-        <div className="plan-door plan-door-right" style={{ transition: inlineTransition }}>
+        <div
+          className="plan-door plan-door-right"
+          style={{
+            transition: inlineTransition,
+            transform: `translateX(${openRatio * 100}%)`,
+          }}
+        >
           {doorState === 'UNKNOWN' && '확인 중'}
         </div>
       </div>
@@ -326,12 +346,27 @@ function App() {
         const hasValidLabel =
           !('label' in p) || p.label === undefined || typeof p.label === 'string';
 
+        // lost와 display_alpha는 둘 다 없거나(정상), 둘 다 존재해야 함 (lost === true, 0 <= display_alpha <= 1)
+        const hasLostField = 'lost' in p && p.lost !== undefined;
+        const hasAlphaField = 'display_alpha' in p && p.display_alpha !== undefined;
+
+        const hasValidLostState =
+          (!hasLostField && !hasAlphaField) ||
+          (hasLostField &&
+            hasAlphaField &&
+            p.lost === true &&
+            typeof p.display_alpha === 'number' &&
+            Number.isFinite(p.display_alpha) &&
+            p.display_alpha >= 0 &&
+            p.display_alpha <= 1);
+
         return (
           hasValidId &&
           hasValidCoords &&
           hasValidState &&
           hasValidSafetyState &&
-          hasValidLabel
+          hasValidLabel &&
+          hasValidLostState
         );
       });
 
@@ -432,7 +467,7 @@ function App() {
             y: -1.0,
             state: 'OUTSIDE',
             safety_state: null,
-            label: 'Passenger #2'
+            label: 'Passenger #3'
           },
           {
             id: 4,
@@ -440,7 +475,7 @@ function App() {
             y: -2.0,
             state: 'OUTSIDE',
             safety_state: null,
-            label: 'Passenger #2'
+            label: 'Passenger #4'
           },
           {
             id: 5,
@@ -448,7 +483,9 @@ function App() {
             y: -3.0,
             state: 'OUTSIDE',
             safety_state: null,
-            label: 'Passenger #2'
+            label: 'Passenger #5',
+            lost: true, // ✨ 점선 테두리
+            display_alpha: 0.5
           }
         ]
       };
@@ -514,6 +551,8 @@ function App() {
     if (safetyState === 'FALL' || safetyState === 'IMMOBILE') return 'danger';
     return 'normal';
   };
+
+  const activePassengerCount = passengers.filter(p => !p.lost).length;
 
   const isDangerActive = passengers.some(
     p => p.safety_state === 'IMMOBILE' && p.state !== 'OUTSIDE'
@@ -609,7 +648,10 @@ function App() {
                 {/* 1. 상단: ID 및 이름 */}
                 <div className="info-header">
                   <span className="id-badge">ID #{selectedPassenger.id}</span>
-                  <strong>{selectedPassenger.label || `Passenger #${selectedPassenger.id}`}</strong>
+                  <strong>
+                    {selectedPassenger.label || `Passenger #${selectedPassenger.id}`}
+                    {selectedPassenger.lost && ' (위치 예측 중)'}
+                  </strong>
                 </div>
 
                 {/* 2. 중단: 남은 세로 공간을 채우는 대형 상태 표시창 */}
@@ -643,7 +685,7 @@ function App() {
         </div>
 
         <div className="visualization-section">
-          <h2>엘리베이터 및 승강장 2D 평면도 (1cm = {SCALE}px Scale)</h2>
+          <h2>엘리베이터 및 승강장 2D 평면도 (1cm = {SCALE}px Scale) — 감지 인원: {activePassengerCount}명</h2>
           
           <div className="canvas-container">
             {/* 데이터 끊김일 때 오버레이 표시 */}
@@ -674,18 +716,27 @@ function App() {
                 const topPos = (CONFIG_CM.ELEV_DEPTH - y_cm + (CONFIG_CM.DOOR_THICKNESS / 2)) * SCALE;
                 const isSelected = selectedDot === p.id ? 'selected-glow' : '';
 
+                // LOST 클래스 및 투명도(0~1 보정, 기본값 1) 계산
+                const isLostClass = p.lost ? 'is-lost' : '';
+                const displayAlpha = typeof p.display_alpha === 'number'
+                  ? Math.min(1, Math.max(0, p.display_alpha))
+                  : 1;
+
                 return (
                 <div 
                   key={p.id} 
-                  className={`passenger-dot ${theme} ${isSelected}`}
-                  style={{ left: leftPos, top: topPos }}
+                  className={`passenger-dot ${theme} ${isSelected} ${isLostClass}`}
+                  style={{ left: leftPos, top: topPos, opacity: displayAlpha }}
                   onClick={(e) => {
                     e.stopPropagation();
                     setSelectedDot(p.id);
                   }}
                 >
 
-                  <div className="dot-core"></div>
+                  <div
+                    className="dot-core"
+                    style={p.lost ? { border: '1.5px dashed rgba(255, 255, 255, 0.9)' } : undefined}
+                  ></div>
                 </div>
               );
             })}
