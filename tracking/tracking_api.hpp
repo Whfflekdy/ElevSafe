@@ -27,6 +27,7 @@
 #include "detection/detection_loader.hpp"
 #include "elevsafe_types.hpp"
 #include "state_machine.hpp"
+#include <algorithm>
 #include "track_to_state.hpp"
 
 struct TrackOutput {
@@ -44,6 +45,7 @@ struct TrackOutput {
     elevsafe::Safety safety = elevsafe::Safety::NORMAL;    // 안전 상태
     // --- 화면 표시용 (processFrame() 에서만 채워진다. 안전 판정과 무관) ---
     // CONFIRMED 이면 항상 true. LOST 이면 time_since_update_s <= display_grace 일 때만 true
+    // (문이 CLOSED 이고 마지막 zone 이 CABIN 또는 DOOR 이면 cabin_closed_grace 까지: 닫힌 캐빈에서는 나갈 수 없음)
     // (예측 위치로 잠깐 이어서 그림). 승객 수 집계는 visible 이 아니라 !lost 로 할 것.
     bool        visible = true;
     float       display_alpha = 1.0f;             // 1.0 정상, LOST 유예 중이면 1.0 -> 0.3 으로 감소
@@ -116,9 +118,23 @@ public:
             for (const elevsafe::TrackStatus& s : st.tracks)
                 if (s.id == t.id) { o.phase = s.phase; o.safety = s.safety; break; }
             // 표시 유예: CONFIRMED 는 항상 표시, LOST 는 유예 시간 이내일 때만 표시
+            const bool closed = door == elevsafe::DoorState::CLOSED;
+            // 문이 닫혀 있고 마지막으로 캐빈·문턱 안쪽에서 본 승객은 밖으로 나갈 수 없음
+            const bool inside_closed = closed &&
+                (o.zone == elevsafe::DetZone::CABIN || o.zone == elevsafe::DetZone::DOOR);
+            // 문이 닫혀 있으면 화면의 모든 승객을 캐빈 안(y >= 0, 벽 안쪽)에 그림 (표시 전용, 트랙은 빼지 않음)
+            // - LOST 예측 위치가 속도 때문에 문 밖으로 밀려 나가는 것 방지
+            // - 닫힌 문에 붙어 선 승객이 문 반사 때문에 문짝 면 너머로 찍히는 것 보정
+            //   (닫힌 문 승강장 덩어리는 B ghost_filter.hall_needs_open 이 이미 거름)
+            if (closed) {
+                o.x = std::clamp(o.x, -kCabinHalfWidth, kCabinHalfWidth);
+                o.y = std::clamp(o.y, kInsideYMin, kCabinYMax);
+            }
             if (o.lost) {
-                o.visible = (o.time_since_update_s <= display_grace_s_);
-                const double ratio = (display_grace_s_ > 0) ? (o.time_since_update_s / display_grace_s_) : 1.0;
+                // 닫힌 캐빈 안 승객은 더 오래 표시 (다인원 가려짐 깜빡임 완화)
+                const double grace = inside_closed ? cabin_closed_grace_s_ : display_grace_s_;
+                o.visible = (o.time_since_update_s <= grace);
+                const double ratio = (grace > 0) ? (o.time_since_update_s / grace) : 1.0;
                 o.display_alpha = o.visible ? static_cast<float>(1.0 - 0.7 * ratio) : 0.0f;
             }
             r.tracks.push_back(o);
@@ -193,4 +209,7 @@ private:
     int min_points_;
     elevsafe::StateMachine sm_;
     double display_grace_s_ = 0.5;   // LOST 표시 유예 [s]. 끊김이 남으면 1.0 까지 올려볼 것
+    // 문 닫힘 표시 정리용 캐빈 경계 [m] (3~6차 cfg cabin ROI: x ±0.75, y ~1.47)
+    static constexpr double kCabinHalfWidth = 0.75, kCabinYMax = 1.47, kInsideYMin = 0.0;
+    double cabin_closed_grace_s_ = 5.0;   // 문 닫힘 + 캐빈·문턱 승객의 LOST 표시 유예 [s] (TrackerConfig::max_age_s 5초와 같게)
 };

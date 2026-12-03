@@ -118,12 +118,20 @@ namespace elevsafe
         return text;
     }
 
+    std::vector<TrackOutput> TrackingDemo::displayTracks(std::int64_t timestampUs,
+        std::vector<TrackOutput>&& tracks)
+    {
+        if (displayStabilizer_) return displayStabilizer_->displayTracks(timestampUs, tracks);
+        return std::move(tracks);
+    }
+
     std::optional<std::string> TrackingDemo::process(const sp::PipelineResult& result,
         Clock::time_point now, std::chrono::system_clock::time_point publishedAt)
     {
-        const auto observation = observe(result);
+        auto observation = observe(result);
+        const auto tracks = displayTracks(result.timestamp_us, std::move(observation.tracks));
         if (lastPublish_ && now - *lastPublish_ < publishPeriod) return std::nullopt;
-        const auto snapshot = trackingSnapshot(result, observation.tracks, publishedAt, includeLost_);
+        const auto snapshot = trackingSnapshot(result, tracks, publishedAt, includeLost_);
         lastPublish_ = now;
         return snapshot; // No timer emits old data when Radar input stops.
     }

@@ -77,6 +77,7 @@ namespace
                      "       [--websocket] [--ws-bind IP] [--ws-port PORT]\n"
                      "       [--ws-remote-control] (loopback, software door mode, CONTROL_LOCAL_TOKEN)\n"
                      "       [--ws-periodic-snapshot] (Radar TCP, --signal-config --websocket)\n"
+                     "       [--danger-display-stabilization] (Radar TCP, --signal-config --websocket)\n"
                      "       [--lost-display] (Radar TCP, --signal-config --websocket)\n"
                      "       elevsafe_backend --ws-mock [--ws-bind IP] [--ws-port PORT] [--ws-duration SECONDS] [--ws-door-sim [--ws-door-scenario NAME]]\n"
                      "       --mock-websocket is an alias for --ws-mock\n";
@@ -301,6 +302,7 @@ int main(int argc, char** argv)
     std::size_t profileLimit = 10000, profileWarmup = 5;
     bool websocketEnabled = false;
     bool periodicSnapshot = false;
+    bool stabilizeDangerDisplay = false;
     bool includeLost = false;
     bool remoteControl = false;
     bool mockMode = false;
@@ -324,6 +326,13 @@ int main(int argc, char** argv)
         {
             if (remoteControl) { std::cerr << "Duplicate --ws-remote-control\n"; return 2; }
             remoteControl = true; ++argument; continue;
+        }
+        if (option == "--danger-display-stabilization")
+        {
+            if (stabilizeDangerDisplay) { std::cerr << "Duplicate --danger-display-stabilization\n"; return 2; }
+            stabilizeDangerDisplay = true;
+            ++argument;
+            continue;
         }
         if (option == "--lost-display")
         {
@@ -536,6 +545,11 @@ int main(int argc, char** argv)
         std::cerr << "--ws-periodic-snapshot requires Radar TCP, --signal-config and --websocket; incompatible with Mock and benchmark.\n";
         return 2;
     }
+    if (stabilizeDangerDisplay && (mockMode || benchmarkMode || !signalConfigPath || !websocketEnabled))
+    {
+        std::cerr << "--danger-display-stabilization requires Radar TCP, --signal-config and --websocket.\n";
+        return 2;
+    }
     if (includeLost && (mockMode || benchmarkMode || !signalConfigPath || !websocketEnabled))
     {
         std::cerr << "--lost-display requires Radar TCP, --signal-config and --websocket; incompatible with Mock and benchmark.\n";
@@ -664,7 +678,7 @@ int main(int argc, char** argv)
         {
             std::cerr << (mockMode ? "[ws] startup/runtime failed: " : "[ws] startup failed: ")
                       << error.what() << '\n';
-            if (mockMode || emulatorDoorSim || periodicSnapshot) return 1;
+            if (mockMode || emulatorDoorSim || periodicSnapshot || stabilizeDangerDisplay) return 1;
             std::cerr << "[ws] disabled for this run; continuing radar processing\n";
         }
         if (mockMode)
@@ -730,6 +744,7 @@ int main(int argc, char** argv)
             std::unique_ptr<elevsafe::TrackingDemo> tracking;
             if (websocket && signal && !benchmarkMode)
                 tracking = std::make_unique<elevsafe::TrackingDemo>(includeLost);
+            if (stabilizeDangerDisplay) tracking->enableDangerDisplayStabilization();
             std::unique_ptr<elevsafe::PeriodicRadarPublisher> periodic;
             if (periodicSnapshot) periodic = std::make_unique<elevsafe::PeriodicRadarPublisher>(*websocket, includeLost);
             std::size_t snapshotsPublished = 0;
@@ -858,14 +873,16 @@ int main(int argc, char** argv)
                                             << " source=" << (request == DoorCommand::NONE ? "normal-cycle" : "C")
                                             << " command=" << Door::name(*applied) << '\n';
                                 }
+                                auto displayTracks = tracking->displayTracks(result.timestamp_us,
+                                    std::move(observation.tracks));
                                 if (periodic)
                                 {
                                     const auto applied = virtualDoor.takeAppliedCommand();
-                                    periodic->observe(result.timestamp_us, std::move(observation.tracks),
+                                    periodic->observe(result.timestamp_us, std::move(displayTracks),
                                         Door::name(virtualDoor.state()),
                                         applied ? std::optional{Door::name(*applied)} : std::nullopt);
                                 }
-                                else radarTracks = std::move(observation.tracks);
+                                else radarTracks = std::move(displayTracks);
                                 const bool firstObservation = !radarTimestamp;
                                 radarTimestamp = result.timestamp_us;
                                 lastRadarObservationAt = receivedAt;
@@ -875,7 +892,8 @@ int main(int argc, char** argv)
                             else if (periodic)
                             {
                                 auto observation = tracking->observe(result);
-                                periodic->observe(result.timestamp_us, std::move(observation.tracks),
+                                periodic->observe(result.timestamp_us,
+                                    tracking->displayTracks(result.timestamp_us, std::move(observation.tracks)),
                                     elevsafe::sp::doorStateToString(result.estimated_door_state));
                             }
                             else if (tracking)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "elevsafe/danger_display_stabilizer.h"
 #include "pipeline/signal_pipeline.h"
 #include "tracking_api.hpp"
 
@@ -24,6 +25,9 @@ namespace elevsafe
     class TrackingDemo
     {
     public:
+        void enableDangerDisplayStabilization() { displayStabilizer_.emplace(); }
+        std::vector<TrackOutput> displayTracks(std::int64_t timestampUs, std::vector<TrackOutput>&& tracks);
+
         using Clock = std::chrono::steady_clock;
         static constexpr auto publishPeriod = std::chrono::milliseconds(100);
         explicit TrackingDemo(bool includeLost = false) : includeLost_(includeLost) {}
@@ -35,6 +39,7 @@ namespace elevsafe
     private:
         bool includeLost_;
         TrackingEngine engine_;
+        std::optional<DangerDisplayStabilizer> displayStabilizer_;
         std::optional<Clock::time_point> lastPublish_;
         std::size_t processedFrames_ = 0;
     };
