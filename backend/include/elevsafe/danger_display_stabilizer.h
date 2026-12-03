@@ -3,8 +3,10 @@
 #include "tracking_api.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -67,16 +69,50 @@ namespace elevsafe
         }
 
     private:
-        // Development S4-4 shows up to about 7 cm between adjacent low-pose C
-        // outputs. Require a larger displacement and sustained measured evidence.
-        static constexpr double deadbandM = 0.12;
+        // Keep the display still while measured observations establish a new position.
+        static constexpr double deadbandM = 0.20;
         static constexpr double maximumStepM = 0.18;
-        static constexpr double followSpeedMps = 0.8;
-        static constexpr std::int64_t movementDurationUs = 250'000;
+        static constexpr double maximumCrossTrackM = 0.14;
+        static constexpr double maximumRetreatM = 0.10;
+        static constexpr std::int64_t movementDurationUs = 1'000'000;
         static constexpr std::int64_t maximumSampleGapUs = 150'000;
+        static constexpr std::size_t representativeSampleCount = 5;
+        static constexpr std::size_t minimumSampleCount = 3;
 
         struct Position { double x, y; };
-        struct Movement { Position direction; Position previous; std::int64_t since; };
+        struct Movement
+        {
+            Position direction;
+            Position previous;
+            double furthestProgress;
+            std::int64_t since;
+            std::array<Position, representativeSampleCount> samples{};
+            std::size_t sampleCount = 0;
+            std::size_t nextSample = 0;
+
+            void append(Position raw)
+            {
+                previous = raw;
+                samples[nextSample] = raw;
+                nextSample = (nextSample + 1) % samples.size();
+                sampleCount = std::min(sampleCount + 1, samples.size());
+            }
+
+            Position representative() const
+            {
+                std::array<double, representativeSampleCount> x{}, y{};
+                for (std::size_t i = 0; i < sampleCount; ++i)
+                {
+                    x[i] = samples[i].x;
+                    y[i] = samples[i].y;
+                }
+                std::sort(x.begin(), x.begin() + sampleCount);
+                std::sort(y.begin(), y.begin() + sampleCount);
+                const auto lower = (sampleCount - 1) / 2;
+                const auto upper = sampleCount / 2;
+                return {std::midpoint(x[lower], x[upper]), std::midpoint(y[lower], y[upper])};
+            }
+        };
         struct Entry
         {
             Position anchor;
@@ -93,21 +129,30 @@ namespace elevsafe
                 state.movement.reset();
                 return;
             }
-            if (!state.movement || std::hypot(raw.x - state.movement->previous.x,
-                raw.y - state.movement->previous.y) > maximumStepM ||
-                displacement.x * state.movement->direction.x +
-                displacement.y * state.movement->direction.y <= 0)
+
+            if (state.movement)
             {
-                state.movement = Movement{displacement, raw, timestampUs};
-                return;
+                auto& movement = *state.movement;
+                const auto& direction = movement.direction;
+                const auto progress = displacement.x * direction.x + displacement.y * direction.y;
+                const auto crossTrack = displacement.y * direction.x - displacement.x * direction.y;
+                if (std::hypot(raw.x - movement.previous.x, raw.y - movement.previous.y) > maximumStepM ||
+                    std::abs(crossTrack) > maximumCrossTrackM || progress <= deadbandM ||
+                    movement.furthestProgress - progress > maximumRetreatM)
+                    state.movement.reset();
+                else
+                    movement.furthestProgress = std::max(movement.furthestProgress, progress);
             }
-            state.movement->previous = raw;
-            if (timestampUs - state.movement->since >= movementDurationUs)
+            if (!state.movement)
+                state.movement = Movement{{displacement.x / distance, displacement.y / distance}, raw,
+                    distance, timestampUs};
+
+            auto& movement = *state.movement;
+            movement.append(raw);
+            if (timestampUs - movement.since >= movementDurationUs && movement.sampleCount >= minimumSampleCount)
             {
-                const auto elapsedSeconds = (timestampUs - state.lastSeen) / 1'000'000.0;
-                const auto fraction = std::min(1.0, followSpeedMps * elapsedSeconds / distance);
-                state.anchor.x += displacement.x * fraction;
-                state.anchor.y += displacement.y * fraction;
+                state.anchor = movement.representative();
+                state.movement.reset();
             }
         }
 

@@ -127,18 +127,25 @@ namespace
         expect(feed(150'000, 0.3) == 0 && feed(200'000, -0.3) == 0 &&
             feed(250'000, 0.3) == 0 && feed(300'000, 0.4, 0.05) == 0,
             "changing direction and predicted CONFIRMED frames must not confirm movement");
-        expect(feed(350'000, 0.3) == 0 && feed(350'000, -9) == 0 && feed(449'999, 0.4) == 0 &&
-            feed(549'999, 0.5) == 0 && feed(599'999, 0.6) == 0 && feed(600'000, 0.6) > 0,
-            "follow coherent measured movement exactly at the microsecond threshold");
-        const auto moving = feed(650'000, 0.62);
-        expect(moving > 0.03 && moving < 0.05, "confirmed motion follows a bounded step");
-        expect(feed(850'000, 1.4) == moving && feed(1'100'000, 1.4) == moving,
-            "widely spaced observations must not count as continuous movement");
-        expect(feed(1'150'000, std::numeric_limits<double>::infinity()) == moving,
+        // Predictions, duplicate timestamps and outliers never complete a window.
+        expect(feed(350'000, 0.3) == 0 && feed(350'000, -9) == 0, "ignore duplicate observations");
+        expect(feed(450'000, 0.31) == 0 && feed(550'000, 0.31) == 0 &&
+            feed(650'000, 0.32, 0.05) == 0, "predictions reset movement evidence");
+        for (std::int64_t ts = 750'000; ts < 1'650'000; ts += 100'000)
+            expect(feed(ts, 0.36) == 0, "repeat detections must wait the full second");
+        expect(feed(1'649'999, 0.37) == 0 && feed(1'650'000, 0.35) == 0,
+            "predicted observation must not contribute time");
+        expect(feed(1'749'999, 0.37) == 0 && feed(1'750'000, 0.9) == 0,
+            "jump precisely at the end of a window cannot relocate the anchor");
+        for (std::int64_t ts = 1'800'000; ts < 2'800'000; ts += 100'000)
+            expect(feed(ts, 0.36) == 0, "a single outlier restarts the measured window");
+        const auto moved = feed(2'800'000, 0.38);
+        expect(moved == 0.36 && feed(2'850'000, 0.41) == moved,
+            "move to a representative position at exactly one second, then relock");
+        for (std::int64_t ts = 3'050'000; ts <= 4'350'000; ts += 200'000)
+            expect(feed(ts, 1.2) == moved, "widely spaced observations cannot confirm movement");
+        expect(feed(4'400'000, std::numeric_limits<double>::infinity()) == moved,
             "invalid measurement must not poison the last finite anchor");
-        expect(feed(1'200'000, 0.9) == moving && feed(1'300'000, 0.9) == moving &&
-            feed(1'400'000, 0.9) == moving && feed(1'450'000, 4.0) == moving,
-            "an outlier at the end of a movement window must not become the anchor");
         expect(feed(0, 5) == 5, "time reversal clears all old state");
         TrackingDemo reconnected;
         reconnected.enableDangerDisplayStabilization();
@@ -147,6 +154,60 @@ namespace
         expect(reconnected.displayTracks(10, {track(8, std::numeric_limits<double>::quiet_NaN(),
             0, Safety::FALL)}).empty(), "invalid dangerous coordinate has no initial anchor");
     }
+
+    void syntheticMotion()
+    {
+        // Deterministic pseudo-random jitter plus one-way drift within the deadband.
+        DangerDisplayStabilizer stationary;
+        unsigned jitter = 37;
+        for (std::int64_t i = 0; i <= 160; ++i)
+        {
+            jitter = jitter * 1664525u + 1013904223u;
+            const auto noise = (static_cast<double>((jitter >> 16) % 21) - 10.0) / 500.0;
+            const auto x = i == 0 ? 0.0 : i * 0.001 + noise;
+            const auto y = i == 0 ? 0.0 : -noise;
+            const auto shown = stationary.displayTracks(i * 50'000, {track(2, x, y, Safety::FALL)}).front();
+            expect(shown.x == 0 && shown.y == 0, "stationary jitter and bounded drift must stay locked");
+        }
+
+        DangerDisplayStabilizer oscillating;
+        for (std::int64_t i = 0; i <= 160; ++i)
+        {
+            const auto x = i == 0 ? 0.0 : (i % 2 == 0 ? 0.24 : 0.36);
+            const auto shown = oscillating.displayTracks(i * 50'000, {track(2, x, 0, Safety::IMMOBILE)}).front();
+            expect(shown.x == 0, "one-sided oscillation beyond the deadband is not sustained progress");
+        }
+
+        for (const double metersPerFrame : {0.005, 0.025})
+        {
+            DangerDisplayStabilizer moving;
+            const double end = metersPerFrame < 0.01 ? 0.5 : 1.5;
+            std::int64_t firstUpdate = -1;
+            double shown = 0;
+            double maximumError = 0;
+            for (std::int64_t i = 0; i <= 170; ++i)
+            {
+                const auto x = std::min(i * metersPerFrame, end);
+                shown = moving.displayTracks(i * 50'000, {track(2, x, 0, Safety::FALL)}).front().x;
+                if (shown != 0 && firstUpdate < 0) firstUpdate = i;
+                maximumError = std::max(maximumError, std::abs(x - shown));
+            }
+            expect(firstUpdate >= 20 && firstUpdate <= (metersPerFrame < 0.01 ? 61 : 30),
+                "slow accumulation and crawling must both eventually move the display");
+            expect(std::abs(shown - end) <= 0.20 && maximumError < 0.71,
+                "stopping leaves a relocked display within the deadband of the measured endpoint");
+        }
+
+        DangerDisplayStabilizer reversing;
+        double shown = 0;
+        for (std::int64_t i = 0; i <= 110; ++i)
+        {
+            const auto x = i < 40 ? i * 0.025 : std::max(-0.40, 1.0 - (i - 40) * 0.025);
+            shown = reversing.displayTracks(i * 50'000, {track(2, x, 0, Safety::FALL)}).front().x;
+        }
+        expect(std::abs(shown + 0.40) <= 0.20, "a sustained direction reversal can establish a new anchor");
+    }
+
     void optionalLostContract()
     {
         for (const bool stabilize : {false, true})
@@ -184,5 +245,6 @@ int main()
 {
     independentPassengers();
     followMovement();
+    syntheticMotion();
     optionalLostContract();
 }
