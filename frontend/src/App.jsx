@@ -26,7 +26,7 @@ const SCALE = 1.6;
  * false: 예시 승객과 문 애니메이션으로 UI 테스트 (서버 연결 안 함)
  * true : WebSocket으로 데이터 수신 및 명령 전송
  */
-const USE_REAL_WEBSOCKET = true;
+const USE_REAL_WEBSOCKET = false;
 // 개발(npm start)일 때는 지금처럼 127.0.0.1, 빌드해서 서버에 올리면 "페이지를 연 주소/radar"
 const RADAR_WS_URL = process.env.REACT_APP_WS_URL
   || (process.env.NODE_ENV === 'production'
@@ -346,15 +346,19 @@ function App() {
         const hasValidLabel =
           !('label' in p) || p.label === undefined || typeof p.label === 'string';
 
-        // [추가] 선택적 lost: 없거나 undefined면 통과, 있으면 boolean이어야 함
-        const hasValidLost =
-          !('lost' in p) || p.lost === undefined || typeof p.lost === 'boolean';
+        // lost와 display_alpha는 둘 다 없거나(정상), 둘 다 존재해야 함 (lost === true, 0 <= display_alpha <= 1)
+        const hasLostField = 'lost' in p && p.lost !== undefined;
+        const hasAlphaField = 'display_alpha' in p && p.display_alpha !== undefined;
 
-        // [추가] 선택적 display_alpha: 없거나 undefined면 통과, 있으면 유한한 number여야 함
-        const hasValidDisplayAlpha =
-          !('display_alpha' in p) ||
-          p.display_alpha === undefined ||
-          (typeof p.display_alpha === 'number' && Number.isFinite(p.display_alpha));
+        const hasValidLostState =
+          (!hasLostField && !hasAlphaField) ||
+          (hasLostField &&
+            hasAlphaField &&
+            p.lost === true &&
+            typeof p.display_alpha === 'number' &&
+            Number.isFinite(p.display_alpha) &&
+            p.display_alpha >= 0 &&
+            p.display_alpha <= 1);
 
         return (
           hasValidId &&
@@ -362,8 +366,7 @@ function App() {
           hasValidState &&
           hasValidSafetyState &&
           hasValidLabel &&
-          hasValidLost &&
-          hasValidDisplayAlpha
+          hasValidLostState
         );
       });
 
@@ -464,7 +467,7 @@ function App() {
             y: -1.0,
             state: 'OUTSIDE',
             safety_state: null,
-            label: 'Passenger #2'
+            label: 'Passenger #3'
           },
           {
             id: 4,
@@ -472,7 +475,7 @@ function App() {
             y: -2.0,
             state: 'OUTSIDE',
             safety_state: null,
-            label: 'Passenger #2'
+            label: 'Passenger #4'
           },
           {
             id: 5,
@@ -480,7 +483,9 @@ function App() {
             y: -3.0,
             state: 'OUTSIDE',
             safety_state: null,
-            label: 'Passenger #2'
+            label: 'Passenger #5',
+            lost: true, // ✨ 점선 테두리
+            display_alpha: 0.5
           }
         ]
       };
@@ -550,7 +555,7 @@ function App() {
   const activePassengerCount = passengers.filter(p => !p.lost).length;
 
   const isDangerActive = passengers.some(
-    p => !p.lost && p.safety_state === 'IMMOBILE' && p.state !== 'OUTSIDE'
+    p => p.safety_state === 'IMMOBILE' && p.state !== 'OUTSIDE'
   );
 
   useEffect(() => {
