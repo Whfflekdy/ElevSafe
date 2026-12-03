@@ -24,6 +24,7 @@ struct TrackerConfig {
                                         // (1~3프레임 짧은 미검출에 화면 승객이 깜빡이는 것 방지. 0이면 예전처럼 바로 LOST)
     double max_age_s = 10.0;             // LOST 상태로 기다리는 최대 시간 [s]
     double tentative_max_gap_s = 1.0;   // TENTATIVE가 이 시간 넘게 갱신 없으면 삭제 [s]
+    double tentative_miss_grace_s = 0.15; // CABIN/HALL 에서 본 TENTATIVE 는 이 시간까지 미검출 유예 (정지 인원 깜빡임, 최대 약 2프레임) [s]
     double lost_vel_decay_per_s = 0.3;  // LOST 중 초당 속도 감쇠 비율 (0.3 = 1초에 30%만 남김, 1이면 감쇠 없음)
     // 칼만 필터
     double q_xy = 1.0;                  // 가속도 표준편차 [m/s^2] (프로세스 노이즈, makeQ의 sigma_a)

@@ -49,9 +49,9 @@ struct Config {
   bool   door_fall_enabled   = true;  // 출입구(DOOR) 구역 낙상 판정 활성화
   int    door_fall_min_points = 25;   // DOOR 구역 통과 중 포인트 손실에 의한 FALL 오탐 방지용 최소 점 수
   // --- 낮은 자세 / 회복 ---
-  double low_drop_m          = 0.65;
+  double low_drop_m          = 0.65;  // baseline - low_drop 이하면 낮은 자세
   double abs_floor_z_m       = 0.45;
-  double abs_floor_hold_sec  = 2.5;  // baseline - low_drop 이하면 낮은 자세
+  double abs_floor_hold_sec  = 2.5;  // z_top 이 abs_floor_z_m 이하로 이만큼 유지되면 FALL (바닥에 누운 채 시작한 트랙용)
   double stand_margin_m      = 0.25;  // baseline - margin 이상이면 서 있음
   double recover_hold_sec    = 5.0;   // 회복 유지 시간(초기값)
   double immobile_sec        = 40.0;  // IMMOBILE 기준(초기값, 출입구·내부 공통)
@@ -160,8 +160,8 @@ class StateMachine {
   struct Track {
     Phase phase = Phase::INSIDE; Zone zone = Zone::UNKNOWN; Safety safety = Safety::NORMAL;
     double last_seen = 0, fall_t = -1, immobile_t = -1, low_since = -1, stand_since = -1;
-    double pending_fall_t = -1;
-    double abs_low_since = -1;          // 급하강 감지 후 실제 바닥 유지 검증 시작 시각
+    double pending_fall_t = -1;          // 급하강 감지 후 실제 바닥 유지 검증 시작 시각
+    double abs_low_since = -1;           // z_top <= abs_floor_z_m 이 시작된 시각
     double baseline = -1;
     double last_x = 0, last_y = 0;
     double first_t = -1;                 // 트랙이 처음 측정된 시각
@@ -260,7 +260,7 @@ class StateMachine {
   void updateSafety(Track& k, const PersonObs& p, double t) {
     const double z = p.z_top;
 
-    // 워밍업: 트랙 생성 직후에는 baseline을 z 중앙값으로 잡되, 2초 내 급하강 낙상 발생 시 즉시 판정 진입
+    // 워밍업: 트랙 생성 직후에는 baseline을 z 최댓값(서 있던 높이)으로 잡고, 2초 내 급하강 낙상이 나면 바로 판정 진입
     if (t - k.first_t < cfg_.warmup_sec) {
       k.warm.push_back(z);
       auto w = k.warm;
@@ -299,7 +299,7 @@ class StateMachine {
       }
       if (k.pending_fall_t >= 0) {
         if (low) {
-          if (t - k.pending_fall_t >= 0.9) {   // 1.2초 이상 실제 낮은 자세 유지 시 FALL 확정 (신발 끈 순간 숙임 방지)
+          if (t - k.pending_fall_t >= 0.9) {   // 0.9초 이상 실제 낮은 자세 유지 시 FALL 확정 (신발 끈 순간 숙임 방지)
             k.safety = Safety::FALL; k.fall_t = k.pending_fall_t; k.immobile_t = -1;
             k.low_since = t; k.stand_since = -1; k.pending_fall_t = -1; k.abs_low_since = -1;
           }
