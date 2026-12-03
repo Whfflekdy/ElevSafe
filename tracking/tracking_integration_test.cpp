@@ -170,6 +170,44 @@ static void testDisplayGrace() {
     }
 }
 
+// 7) 문 닫힘 화면 정리: 화면의 모든 승객을 캐빈 안에 그림 (트랙은 빼지 않음)
+static void testClosedDoorDisplay() {
+    std::printf("[7] 문 닫힘 화면 정리\n");
+    {   // 문 쪽으로 걷다 끊긴 승객: 예측은 문 밖으로 가지만 화면 위치는 캐빈 안
+        TrackingEngine e;
+        FrameResult r; int f = 0;
+        for (int i = 0; i < 30; ++i, ++f)
+            r = e.processFrame(frame(f, {det(0, 1.20 - 0.035 * i, 1.7, DetZone::CABIN)}), DoorState::CLOSED);
+        const int id = r.tracks.empty() ? -1 : r.tracks[0].id;
+        for (int i = 0; i < 30; ++i, ++f) r = e.processFrame(frame(f, {}), DoorState::CLOSED);
+        const TrackOutput* t = find(r, id);
+        CHECK(t && t->lost && t->visible && t->y >= 0.0, "문 닫힘: 끊긴 승객 화면 위치가 문 밖으로 안 나감");
+        const Track* raw = nullptr;
+        for (const auto& k : e.manager().tracks()) if (k.id == id) raw = &k;
+        CHECK(raw && raw->y() < 0.0, "(확인) 추적 예측 위치 자체는 문 쪽으로 계속 감 - 표시만 묶음");
+    }
+    {   // 문짝 면 너머(y -0.3)로 찍힌 확정 트랙: 출력에서 빼지 않고(backend 계약) 화면 위치만 문 안쪽
+        auto run = [](DoorState door) {
+            TrackingEngine e;
+            FrameResult r;
+            for (int f = 0; f < 70; ++f) r = e.processFrame(frame(f, {det(0, -0.30, 1.7, DetZone::DOOR)}), door);
+            return r;
+        };
+        const FrameResult c = run(DoorState::CLOSED);
+        CHECK(!c.tracks.empty() && c.tracks[0].y >= 0.0, "문 닫힘: 문짝 면 너머 트랙도 남기고 문 안쪽에 그림");
+        const FrameResult o = run(DoorState::OPEN);
+        CHECK(!o.tracks.empty() && o.tracks[0].y < -0.25, "문 열림: 위치 그대로");
+    }
+    {   // 문턱(y -0.08)까지 걸어간 승객: 문 닫힘이면 문 안쪽(y >= 0)에 그림
+        TrackingEngine e;
+        FrameResult r;
+        for (int f = 0; f < 30; ++f)
+            r = e.processFrame(frame(f, {det(0, 0.30 - (f < 20 ? 0.0 : 0.019 * (f - 19)), 1.7, DetZone::CABIN)}), DoorState::CLOSED);
+        for (int f = 30; f < 40; ++f) r = e.processFrame(frame(f, {det(0, -0.08, 1.7, DetZone::DOOR)}), DoorState::CLOSED);
+        CHECK(!r.tracks.empty() && !r.tracks[0].lost && r.tracks[0].y >= 0.0, "문 닫힘: 문턱에 선 확정 승객도 문 안쪽에 그림");
+    }
+}
+
 int main() {
     testHallFilter();
     testEnterAndClose();
@@ -177,6 +215,7 @@ int main() {
     testLostDuringFall();
     testReset();
     testDisplayGrace();
+    testClosedDoorDisplay();
     std::printf(g_fail ? "\n실패 %d건\n" : "\n전부 통과\n", g_fail);
     return g_fail ? 1 : 0;
 }
