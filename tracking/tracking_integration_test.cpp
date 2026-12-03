@@ -170,7 +170,7 @@ static void testDisplayGrace() {
     }
 }
 
-// 7) 문 닫힘 화면 정리: 모든 승객을 캐빈 안에 그리고, 닫힌 문 너머 트랙은 빼기
+// 7) 문 닫힘 화면 정리: 화면의 모든 승객을 캐빈 안에 그림 (트랙은 빼지 않음)
 static void testClosedDoorDisplay() {
     std::printf("[7] 문 닫힘 화면 정리\n");
     {   // 문 쪽으로 걷다 끊긴 승객: 예측은 문 밖으로 가지만 화면 위치는 캐빈 안
@@ -186,15 +186,17 @@ static void testClosedDoorDisplay() {
         for (const auto& k : e.manager().tracks()) if (k.id == id) raw = &k;
         CHECK(raw && raw->y() < 0.0, "(확인) 추적 예측 위치 자체는 문 쪽으로 계속 감 - 표시만 묶음");
     }
-    {   // 닫힌 문 너머(y -0.3) 확정 트랙: 문 닫힘이면 화면에서 빠지고, 열림이면 보임
+    {   // 문짝 면 너머(y -0.3)로 찍힌 확정 트랙: 출력에서 빼지 않고(backend 계약) 화면 위치만 문 안쪽
         auto run = [](DoorState door) {
             TrackingEngine e;
             FrameResult r;
             for (int f = 0; f < 70; ++f) r = e.processFrame(frame(f, {det(0, -0.30, 1.7, DetZone::DOOR)}), door);
             return r;
         };
-        CHECK(run(DoorState::CLOSED).tracks.empty(), "문 닫힘: 문 너머 트랙은 화면에서 뺌");
-        CHECK(!run(DoorState::OPEN).tracks.empty(), "문 열림: 문 너머 트랙도 보임");
+        const FrameResult c = run(DoorState::CLOSED);
+        CHECK(!c.tracks.empty() && c.tracks[0].y >= 0.0, "문 닫힘: 문짝 면 너머 트랙도 남기고 문 안쪽에 그림");
+        const FrameResult o = run(DoorState::OPEN);
+        CHECK(!o.tracks.empty() && o.tracks[0].y < -0.25, "문 열림: 위치 그대로");
     }
     {   // 문턱(y -0.08)까지 걸어간 승객: 문 닫힘이면 문 안쪽(y >= 0)에 그림
         TrackingEngine e;

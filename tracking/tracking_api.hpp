@@ -122,11 +122,11 @@ public:
             // 문이 닫혀 있고 마지막으로 캐빈·문턱 안쪽에서 본 승객은 밖으로 나갈 수 없음
             const bool inside_closed = closed &&
                 (o.zone == elevsafe::DetZone::CABIN || o.zone == elevsafe::DetZone::DOOR);
+            // 문이 닫혀 있으면 화면의 모든 승객을 캐빈 안(y >= 0, 벽 안쪽)에 그림 (표시 전용, 트랙은 빼지 않음)
+            // - LOST 예측 위치가 속도 때문에 문 밖으로 밀려 나가는 것 방지
+            // - 닫힌 문에 붙어 선 승객이 문 반사 때문에 문짝 면 너머로 찍히는 것 보정
+            //   (닫힌 문 승강장 덩어리는 B ghost_filter.hall_needs_open 이 이미 거름)
             if (closed) {
-                // 닫힌 문 너머에 보이는 트랙 = 문(거울) 반사 유령이거나 문 밖 사람: 화면에서 뺌 (표시 전용)
-                // 단, 캐빈 안에서 놓친 승객(LOST)은 예측이 문 밖으로 밀려 나간 것이라 빼지 않고 아래에서 안으로 묶음
-                if (o.y < kDoorFaceY && !(inside_closed && o.lost)) continue;
-                // 문이 닫혀 있으면 화면의 모든 승객을 캐빈 안(문 안쪽 y >= 0, 벽 안쪽)에 그림 (표시 전용)
                 o.x = std::clamp(o.x, -kCabinHalfWidth, kCabinHalfWidth);
                 o.y = std::clamp(o.y, kInsideYMin, kCabinYMax);
             }
@@ -201,7 +201,7 @@ private:
     int min_points_;
     elevsafe::StateMachine sm_;
     double display_grace_s_ = 0.5;   // LOST 표시 유예 [s]. 끊김이 남으면 1.0 까지 올려볼 것
-    // 문 닫힘 표시 정리용 캐빈 경계 [m] (3~6차 cfg cabin ROI: x ±0.75, y ~1.47 / 문짝 면 y -0.15)
-    static constexpr double kCabinHalfWidth = 0.75, kCabinYMax = 1.47, kInsideYMin = 0.0, kDoorFaceY = -0.15;
+    // 문 닫힘 표시 정리용 캐빈 경계 [m] (3~6차 cfg cabin ROI: x ±0.75, y ~1.47)
+    static constexpr double kCabinHalfWidth = 0.75, kCabinYMax = 1.47, kInsideYMin = 0.0;
     double cabin_closed_grace_s_ = 5.0;   // 문 닫힘 + 캐빈·문턱 승객의 LOST 표시 유예 [s] (TrackerConfig::max_age_s 5초와 같게)
 };
