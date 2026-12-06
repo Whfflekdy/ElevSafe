@@ -221,6 +221,44 @@ void testDoorMotion() {
     EXPECT(d.state() == DoorState::CLOSED);                             // 그대로
 }
 
+// 막대·팔 거르기 (12/4): 방향이 자주 바뀌는 움직임은 문이 아님 → 움직임 전 상태로 되돌림
+void testDoorMotionStick() {
+    DoorStateConfig c;
+    c.view_zone = {-0.44f, 0.44f, -2.88f, -0.18f, 0.1f, 2.1f};
+    c.motion_enabled = true;
+    c.motion_zone = {-0.6f, 0.6f, -0.18f, 0.27f, 1.8f, 2.4f};
+    c.motion_initial = DoorState::CLOSED;
+    EXPECT(DoorStateEstimator::flipRatio({1, 1, 1, 1}) == 0.0f);
+    EXPECT(DoorStateEstimator::flipRatio({1, -1, 0, 1, -1}) == 1.0f);   // 0 은 건너뜀
+
+    // 막대: 2프레임마다 방향이 바뀜 (flip 약 0.5)
+    auto wave = [](DoorStateEstimator& d) {
+        for (int i = 0; i < 16; ++i) d.update(doorLeafPoints(30, (i / 2) % 2 ? -0.15f : 0.15f));
+        for (int i = 0; i < 20; ++i) d.update(Frame{});
+    };
+    {
+        DoorStateEstimator d(c);                 // 끔: 예전처럼 움직임으로 봄 → 닫힌 문이 바뀜
+        wave(d);
+        EXPECT(d.state() != DoorState::CLOSED);
+    }
+    c.motion_max_flip = 0.3f;
+    {
+        DoorStateEstimator d(c);                 // 켬: 막대로 보고 CLOSED 로 되돌림
+        wave(d);
+        EXPECT(d.state() == DoorState::CLOSED);
+    }
+    {
+        DoorStateEstimator d(c);                 // 켬이어도 진짜 문(한 방향)은 그대로
+        for (int i = 0; i < 10; ++i) d.update(doorLeafPoints(30, 0.15f));
+        EXPECT(d.state() == DoorState::OPENING);
+        for (int i = 0; i < 20; ++i) d.update(Frame{});
+        EXPECT(d.state() == DoorState::OPEN);
+        for (int i = 0; i < 10; ++i) d.update(doorLeafPoints(30, -0.15f));
+        for (int i = 0; i < 20; ++i) d.update(Frame{});
+        EXPECT(d.state() == DoorState::CLOSED);
+    }
+}
+
 void testDoorMotionReopen() {
     DoorStateConfig c;
     c.view_zone = {-0.44f, 0.44f, -2.88f, -0.18f, 0.1f, 2.1f};
@@ -438,6 +476,7 @@ int main() {
     run("ROI: HALL 켜짐/꺼짐", testRoiHall);
     run("문 상태: 문짝 움직임", testDoorMotion);
     run("문 상태: 닫히다가 다시 열림", testDoorMotionReopen);
+    run("문 상태: 막대·팔 (방향이 자주 바뀌면 되돌림)", testDoorMotionStick);
     run("문 상태: 시작 상태·재연결 이어받기", testDoorMotionInitialAndSeed);
     run("유령 거르기: 크기·위치·HALL 문·문턱 띠", testGhostFilter);
     run("문 상태: 사람 통과로 열림 바로잡기", testDoorPassage);
