@@ -79,6 +79,140 @@ namespace
         std::cout << "B GhostFilter -> A -> C PASS: 19/20/39, rear 59/60, radial in/out, OFF and empty frame\n";
     }
 
+    void testLostDisplay()
+    {
+        using Json = nlohmann::json;
+        using namespace std::chrono_literals;
+        const std::chrono::system_clock::time_point utc{};
+        const auto snapshot = [&](const std::vector<TrackOutput>& tracks, bool includeLost) {
+            return Json::parse(elevsafe::trackingSnapshot(50, tracks, utc, "OPEN", "HOLD", includeLost));
+        };
+        TrackOutput confirmed{};
+        confirmed.state = TrackState::CONFIRMED;
+        confirmed.id = 11;
+        confirmed.x = 0.25;
+        confirmed.y = 0.8;
+        TrackOutput visible = confirmed;
+        visible.state = TrackState::LOST;
+        visible.id = 12;
+        visible.lost = true;
+        visible.x = 0.5;
+        visible.y = -1.25;
+        visible.phase = elevsafe::Phase::EXITING;
+        visible.safety = elevsafe::Safety::IMMOBILE;
+        visible.display_alpha = 0.375f;
+        auto hidden = visible;
+        hidden.id = 13;
+        hidden.visible = false;
+        TrackOutput tentative{};
+        tentative.id = 14;
+        const std::vector<TrackOutput> tracks{confirmed, visible, hidden, tentative};
+        const auto off = snapshot(tracks, false);
+        const auto on = snapshot(tracks, true);
+        expect(off.size() == 5 && on.size() == 5 && off["passengers"].size() == 1
+            && on["passengers"].size() == 2 && on["passengers"][0] == off["passengers"][0],
+            "LOST toggle changed top-level or confirmed passenger format");
+        expect(off["passengers"][0] == Json{{"id",11},{"x",0.25},{"y",0.8},{"state","INSIDE"},{"safety_state",nullptr}},
+            "CONFIRMED format changed");
+        expect(on["passengers"][1] == Json{{"id",12},{"x",0.5},{"y",-1.25},
+            {"state","EXITING"},{"safety_state","IMMOBILE"},{"lost",true},{"display_alpha",0.375}}
+            && on["passengers"][1]["lost"].is_boolean() && on["passengers"][1]["display_alpha"].is_number(),
+            "LOST prediction, id, phase, safety or display fields changed");
+        expect(on["door_command"] == off["door_command"] && on["door_state"] == off["door_state"]
+            && snapshot({}, true)["passengers"].empty(), "LOST toggle changed command/door or empty list");
+        for (const float invalid : {std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(), -0.01f, 1.01f})
+        {
+            auto bad = visible;
+            bad.display_alpha = invalid;
+            expect(snapshot({confirmed, bad}, true) == off, "malformed LOST alpha discarded valid passengers");
+        }
+        auto bad = visible;
+        bad.x = std::numeric_limits<double>::infinity();
+        expect(snapshot({bad, confirmed}, true) == off, "non-finite LOST x discarded valid passengers");
+        bad = visible;
+        bad.y = std::numeric_limits<double>::quiet_NaN();
+        expect(snapshot({confirmed, bad}, true) == off, "non-finite LOST y discarded valid passengers");
+        bad = visible;
+        bad.id = -1;
+        expect(snapshot({confirmed, bad}, true) == off, "invalid public LOST id reached JSON");
+
+        elevsafe::RadarSnapshotSchedule schedule(true);
+        const elevsafe::RadarSnapshotSchedule::Time zero{};
+        schedule.observe(50, {visible}, "OPEN", "HOLD", zero);
+        const auto first = Json::parse(*schedule.poll(zero, utc));
+        const auto stalled = Json::parse(*schedule.poll(zero + 5s, utc + 5s));
+        expect(stalled["passengers"] == first["passengers"] && stalled["timestamp_us"] == first["timestamp_us"]
+            && stalled["timestamp"] != first["timestamp"] && stalled["door_command"].is_null(),
+            "idle publisher changed C visibility, age or command event");
+        schedule.end();
+        expect(!schedule.poll(zero + 6s, utc), "old LOST survived session end");
+        schedule.observe(0, {}, "CLOSED", std::nullopt, zero + 7s);
+        expect(Json::parse(*schedule.poll(zero + 7s, utc))["passengers"].empty(), "new session inherited LOST");
+    }
+
+    void testLostDisplayBoundaries()
+    {
+        using Json = nlohmann::json;
+        const std::chrono::system_clock::time_point utc{};
+        TrackingEngine engine;
+        Detection detection{};
+        detection.cx = 0.25;
+        detection.cy = 0.8;
+        detection.cz = 1;
+        detection.n_points = 40;
+        detection.zone = elevsafe::DetZone::CABIN;
+        const auto frame = [&](std::int64_t time, bool detected) {
+            FrameDetections input{};
+            input.timestamp_us = time;
+            if (detected) input.detections.push_back(detection);
+            return engine.processFrame(input);
+        };
+        const auto seed = [&] {
+            engine.reset();
+            FrameResult confirmed;
+            for (int i = 0; i < TrackerConfig{}.n_init; ++i) confirmed = frame(i * 50000, true);
+            expect(confirmed.tracks.size() == 1 && !confirmed.tracks[0].lost, "seed did not confirm track");
+            return confirmed;
+        };
+        const auto wire = [&](const FrameResult& result) {
+            return Json::parse(elevsafe::trackingSnapshot(result.timestamp_us, result.tracks,
+                utc, "CLOSED", std::nullopt, true))["passengers"];
+        };
+        const auto seedResult = seed();
+        const auto last = seedResult.timestamp_us;
+        const auto id = seedResult.tracks[0].id;
+        for (std::int64_t gap : {199999, 200000, 200001, 499999, 500000, 500001})
+        {
+            const auto result = frame(last + gap, false);
+            expect(result.tracks.size() == 1, "tracking grace changed track membership");
+            const auto& track = result.tracks[0];
+            const auto passengers = wire(result);
+            expect(track.id == id && track.lost == (gap > 200000) && track.visible == (gap <= 500000),
+                "0.2s/0.5s boundary or ID changed");
+            if (gap > 500000) expect(passengers.empty(), "hidden LOST was emitted");
+            else if (gap > 200000)
+                expect(passengers.size() == 1 && passengers[0]["lost"] == true
+                    && passengers[0]["display_alpha"] == track.display_alpha, "display alpha was recomputed");
+            else
+                expect(passengers.size() == 1 && !passengers[0].contains("lost")
+                    && !passengers[0].contains("display_alpha"), "confirmed grace leaked display fields");
+        }
+        auto reappeared = wire(frame(last + 550000, true));
+        expect(reappeared.size() == 1 && reappeared[0]["id"] == id && !reappeared[0].contains("lost"),
+            "hidden track failed to return with its public id");
+        frame(last + 800000, false);
+        reappeared = wire(frame(last + 900000, true));
+        expect(reappeared.size() == 1 && reappeared[0]["id"] == id && !reappeared[0].contains("display_alpha"),
+            "visible LOST failed to return with its public id");
+        frame(last + 1200000, false);
+        const auto expired = last + 900000 + 5000001;
+        expect(frame(expired, false).tracks.empty(), "expired LOST survived Tracker deletion");
+        expect(wire(frame(expired + 50000, true)).empty(), "expired public id leaked to tentative replacement");
+        engine.reset();
+        expect(wire(frame(0, false)).empty(), "Radar reset retained prior passengers");
+    }
+
     void testPeriodicSnapshotSchedule()
     {
         using namespace std::chrono_literals;
@@ -314,6 +448,8 @@ int main(int argc, char** argv)
         testEmulatorDoorArbitration();
         testEmulatorAutoCycle();
         testPeriodicSnapshotSchedule();
+        testLostDisplay();
+        testLostDisplayBoundaries();
         using namespace std::chrono_literals;
         using Json = nlohmann::json;
         using Demo = elevsafe::TrackingDemo;

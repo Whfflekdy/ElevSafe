@@ -9,6 +9,9 @@ consumer로 전달하는 단일 스레드 runtime입니다. `--signal-config PAT
 지정하면 Adapter를 통해 B `SignalPipeline`을 호출하고 결과를 console에 출력합니다.
 옵션을 생략하면 기존 수신/console 경로를 유지합니다. Radar 모드에서 `--signal-config`와
 `--websocket`을 함께 지정하면 아래 시연용 B→C→WebSocket 경로를 활성화합니다.
+
+`--danger-display-stabilization`은 Signal 설정과 WebSocket을 사용하는 Radar TCP 모드의 선택 옵션입니다. 기본값은 OFF입니다. FALL/IMMOBILE 승객마다 첫 유효 검출 좌표를 표시 기준으로 고정합니다. 기준에서 20cm를 벗어난 실측이 1초 동안 같은 이동 방향에서 이어지면 최근 최대 5개 실측의 X/Y 중앙값으로 표시 위치를 한 번 갱신하고 다시 고정합니다. 진행 방향에서 14cm 넘게 벗어나거나 최대 진행 위치에서 10cm 넘게 되돌아가면 이동 확인을 다시 시작합니다. 연속 검출 간격 150ms, 좌표 간격 18cm를 넘거나 예측만 들어오는 경우에도 이동 확인을 다시 시작합니다. 공개 추적 결과에는 매칭된 B 클러스터 식별자가 없으므로 장시간 이어지는 좌표 편향과 실제 이동을 항상 구분할 수는 없습니다.
+기준점은 승객 ID와 Radar 세션별로 관리합니다. NORMAL에서는 곧바로 C의 좌표를 전송합니다. FALL/IMMOBILE 표시 좌표는 C의 추적 좌표와 달라질 수 있으며 안전 판단, 문 제어 및 기존 JSON 필드는 그대로 유지합니다.
 C Safety/State 판단과 물리 문 제어는 연결하지 않습니다.
 
 기존 WebSocket transport와 명시적 Mock 모드가 A-B 실행 경로와 공존합니다.
@@ -598,7 +601,7 @@ D 코드 변경은 이번 작업에 포함하지 않습니다. 이 Backend 브�
 
 ```powershell
 # Repository 루트에서 실행. 아래 경로는 기본 루트 Release Build 기준입니다.
-Set-Location 'C:\Users\kimji\ElevSafe'
+# Run from the repository root.
 & '.\build-integrated\backend\Release\elevsafe_backend.exe' --ws-mock --ws-bind 127.0.0.1 --ws-port 8080 --ws-duration 60
 ```
 
@@ -990,8 +993,8 @@ PID·실행 시각·EXE SHA256·ExitCode는 `mock-process-result.json`에 기록
 이번 검증 EXE를 D팀이 동일 PC에서 실행하는 명령:
 
 ```powershell
-Set-Location 'C:\Users\kimji\ElevSafe'
-$bin = 'C:\Users\kimji\ElevSafe\build-integrated\diagnostics\ws-mock-ready-20261105_190551\root\backend\Release'
+# Run from the repository root.
+$bin = (Resolve-Path 'build-integrated/diagnostics/ws-mock-ready-20261105_190551/root/backend/Release').Path
 & "$bin\elevsafe_backend.exe" --ws-mock --ws-bind 127.0.0.1 --ws-port 8080 --ws-duration 60
 ```
 
@@ -1549,7 +1552,19 @@ C UNKNOWN으로, AUTO CLOSING은 C OPEN으로 전달합니다. D에는 가상 �
 `passengers`는 CONFIRMED 공개 Tracking ID와 x/y(m)의 전체 목록입니다. B cluster_id나 센서
 Target ID를 사용하지 않습니다. `state`는 C의 Phase(OUTSIDE, ENTERING, INSIDE, EXITING)이고,
 `safety_state`는 NORMAL일 때 null, 위험 상태일 때 FALL 또는 IMMOBILE입니다.
-LOST 이력은 C에서 유지하고 Snapshot에는 CONFIRMED 승객만 포함합니다. LOST 표시 정책은 후속 협의 대상입니다.
+기본 Snapshot은 CONFIRMED 승객만 전송합니다. Radar TCP에서 `--signal-config`와
+`--websocket`을 사용할 때 `--lost-display`를 추가하면 C가 표시 가능한 LOST도 전송합니다.
+가상 문 및 선택적 주기 발행에도 적용되며 Mock과 benchmark에서는 사용할 수 없습니다.
+
+LOST 항목에만 `lost: true`와 `display_alpha`(0~1 사이의 유한한 숫자)를 함께 추가합니다.
+좌표는 C의 예측값이며 공개 ID, Phase, Safety는 기존과 동일한 규칙으로 전달합니다.
+기존 승객 키와 Snapshot 최상위 다섯 필드는 유지됩니다. 잘못된 LOST 표시 항목은
+해당 항목만 제외합니다. Bridge와 Relay는 기존 형식과 새 필드 쌍을 모두 수용합니다.
+
+표시 상한은 마지막 매칭 이후 총 0.5초의 Radar 관측 시간입니다. 입력 정지 중 주기
+발행은 마지막 관측의 `timestamp_us`와 트랙을 재사용하므로 LOST 표시값도 유지될 수
+있습니다. 추적·안전·문 제어에는 영향을 주지 않습니다. D의 투명도, 인원 집계 및
+경보 처리를 검증한 뒤 기본 운영에서 활성화합니다.
 일반 Radar에서는 C의 전체 Safety, 경고와 자동 문 요청을 진단용 결과로만 유지합니다.
 Emulator의 자동 명령 적용 조건은 아래 가상 문 제어 절을 따릅니다.
 
@@ -1753,3 +1768,135 @@ A는 Relay가 응답한 남은 TTL에서 왕복 경과 전체를 차감하는 �
 않고 APPLIED를 반환하며 기존 JSON v7 door_command 적용 이벤트를 남긴다.
 동일 소유자의 중복 명령은 거부하고 제어권을 변경하지 않는다.
 인증 및 배포 설정은 deploy/README.md에 설명한다.
+
+## Experimental model device
+
+See [device protocol, operating limits and local GUI launcher](../firmware/README.md).
+
+`--model-feedback-virtual` selects a Virtual MCU as the door state and completion source.
+It requires `--emulator-door-sim`, Radar TCP, signal configuration and loopback WebSocket.
+It is mutually exclusive with `--model-virtual`, `--model-serial`, and remote control.
+`ModelDemo.ps1 Feedback` uses the same Dashboard and manually started Radar Emulator as
+`ModelDemo.ps1 Backend`.
+
+For board bring-up, use `elevsafe_model_diagnose --com COMn` with the actuator
+unpowered. This standalone executable uses the same serial transport and
+protocol without Radar, WebSocket, or a motion command path.
+`elevsafe_model_diagnose --virtual` exercises the same diagnostic session locally.
+The diagnostic exits successfully after a correlated output-gate confirmation.
+Use `ModelDemo.ps1 Views -HttpPort 13000` with the usual build and Python arguments
+if port 3000 is occupied. The Dashboard's WebSocket port is independent of this
+HTTP port.
+
+A local command reserves arbitration ownership when queued. An ACK or a matching DONE
+without a preceding ACK produces one applied-command event. OPEN/CLOSE release manual
+ownership only on matching limit-confirmed DONE. HOLD stays manual through HELD until a
+permitted manual replacement. The normal cycle's open dwell starts on device completion.
+The five JSON v7 fields and latest-Snapshot event delivery are retained. Device updates
+reuse the latest Radar timestamp and tracks. C still evaluates only Radar observations.
+
+Only an A-approved AUTO HOLD replacing the active AUTO CLOSE uses the reserved Bridge
+slot. It supersedes the CLOSE retry and ignores the old reply for arbitration. The Bridge
+blocks new requests after a device failure or result overflow. Status older than 750 ms,
+fault, STOP, and inconsistent endpoint limits map to UNKNOWN. The Dashboard's existing
+UNKNOWN graphic and command-send display have limited diagnostic meaning; use
+[model-feedback] and [model] logs for accepted commands, failures and completion.
+
+In this virtual-only mode Radar EOF drops queued requests and disables their retries.
+A write already handed to the transport may complete, and accepted movement may finish
+without a Radar connection. The device session and observed position survive normal
+Radar reconnect. The new Radar session does not replay prior applied events. This is
+a test policy. Physical shutdown latency, drive-readiness identity, and remote APPLIED
+semantics require separate design before enabling device-authoritative Serial control.
+
+## Stage 11 timed feedback
+
+`--model-feedback-demo-virtual` runs the opt-in timed Virtual MCU over the same
+authenticated control path and WebSocket Snapshot path. On Windows,
+`--model-feedback-serial COMn` selects the gated ESP32 bench path. Both require
+the existing Radar TCP, signal configuration, loopback WebSocket and
+`--emulator-door-sim` options. Add `--ws-remote-control` for authenticated
+remote operators. A device ACK records receipt. The timed mode publishes
+an applied command only after the device reports output application.
+An estimated endpoint is represented as UNKNOWN in the current Snapshot.
+Real timed Serial automatic commands remain disabled pending team policy.
+
+See the [device protocol guide](../firmware/README.md).
+
+[ESP32 배선 및 Flash 가이드](../firmware/boards/esp32_devkitc/README.md).
+
+## Stage 16 탁상 문 모형
+
+`--model-exhibit-virtual`로 가상 장치를 실행한다. Windows의
+`--model-exhibit-serial COMn`은 동일 Exhibit 버전(`0x000202`)의 ESP32 이미지와 함께 사용한다.
+두 옵션 모두 기존 Radar TCP, `--signal-config`, `--websocket`,
+`--emulator-door-sim`이 필요하다. 관제 명령에는 기존 Relay·Bridge 인증과
+`--ws-remote-control`을 사용한다. 시험할 때는 loopback과 로컬 Bridge를 사용한다.
+Stage 11/12의 NC STOP 벤치 이미지와 옵션은 기존 조건을 유지한다.
+Windows 실행기는 `ModelDemo.ps1 -Scenario ExhibitVirtual`과
+`-Scenario ExhibitSerial`을 지원한다. 실물 실행 시 `-ComPort`와
+무부하 보정 확인 후의 `-BenchApproved`가 필요하다.
+
+- 물리 OPEN(GPIO26)은 디바운스가 끝나면 OPEN을 한 번 요청하고, 1초 이상
+  누르면 HOLD를 한 번 요청한다. 해제는 이 물리 요청만 해제한다.
+- CLOSE(GPIO27)는 눌림당 한 번 요청한다. OPEN을 누르는 동안의 CLOSE는
+  버리고 나중에 재실행하지 않는다. 유효한 관제 제어권이 있으면 물리 요청을 버린다.
+  관제 제어권 종료만으로 기존 관제 HOLD를 해제하거나 자동으로 닫지 않는다.
+  제어권 종료 이후 새 물리 CLOSE가 승인되면 기존 관제 HOLD를 끝낸다.
+  C 안전 HOLD 또는 별도의 Backend HOLD가 남아 있으면 물리 CLOSE도 차단한다.
+  명시적인 Backend CLOSE로는 같은 Backend의 HOLD를 끝낼 수 있다.
+  물리 OPEN, 관제 HOLD 또는 C 안전 HOLD가 활성화돼 있으면 이 CLOSE도 차단한다.
+- Backend는 열림 추정 후 일반 OPEN에 4초 대기 시간을 적용한다. 물리
+  OPEN을 계속 누르거나 관제·Backend·C HOLD가 활성화된 동안은 대기를 멈춘다.
+  대기 중 재입력은 4초를 다시 시작한다. C의 문턱 점유와 Radar 정체는 닫힘을 차단한다.
+- 이 모드의 Dashboard `OPEN`과 `CLOSED`는 시간 기반 추정이다. 출력 적용은
+  ESP32의 `APPLIED`, 목표 위치 추정은 `TARGET_ESTIMATED`로 확인한다.
+  기존 WebSocket 필드와 명령 어휘를 사용한다.
+
+ESP32 구동 이미지에는 `ELEVSAFE_TIMED_DEMO`, `ELEVSAFE_TIMED_NO_STOP`,
+`ELEVSAFE_EXHIBIT_DEMO`가 필요하다. PWM과 보정 승인은 어댑터 전압·극성,
+서보 입력 호환성 및 무부하 범위를 실제로 확인한 뒤 활성화한다. 출력은
+보정 승인, 유효한 Serial 세션 및 현장에서의 초기 위치 선언을 요구한다.
+실제 모형을 수동으로 닫힘 끝점에 둔 뒤 두 버튼을 한 번 모두 놓고 둘을
+1초 이상 같이 누르면 닫힘 기준이 선언된다. 기준 선언 자체에는 모터
+명령이 없으며, 두 버튼을 모두 놓은 뒤 새 입력으로 제어한다.
+
+GPIO32의 NO STOP은 연결된 경우 계속 반응한다. 단선과 정상 해제는
+구분할 수 없다. GPIO33 복구 버튼과 리미트 센서는 탁상 모형에 사용하지
+않는다. 외부 서보 전원은 독립적으로 차단할 수 있어야 한다.
+
+### ESP32 문 모형
+
+실물 COM 포트는 Windows에서만 사용하며, 기본 실행과 기존 Mock·Radar 경로는 하드웨어 연결을 요구하지 않습니다. 모델 모드는 `--emulator-door-sim`과 함께 명시적으로 선택합니다.
+
+~~~powershell
+$backend = 'build-integrated/backend/Release/elevsafe_backend.exe'
+$cfg = 'backend/tests/data/signal_integration.cfg'
+powershell -ExecutionPolicy Bypass -File backend/tools/ModelDemo.ps1 ExhibitVirtual -BackendExe $backend -SignalConfig $cfg
+# 실제 Radar 재생에 맞는 cfg와 외부 전원 및 배선을 확인한 뒤 실행
+powershell -ExecutionPolicy Bypass -File backend/tools/ModelDemo.ps1 ExhibitSerial -BackendExe $backend -SignalConfig $cfg -ComPort COM5 -BenchApproved
+~~~
+
+가상 Exhibit는 가상 장치가 CLOSED 기준을 선언합니다. 실물은 닫힌 문 앞에서 OPEN·CLOSE를 함께 눌러 CLOSED를 선언합니다. `-RemoteControl`은 기존 관리자 인증과 로컬 Bridge 토큰이 준비된 경우에만 활성화합니다. 위험 HOLD는 관리자 CLOSE보다 우선합니다. C에는 B의 Radar 문 추정값을 전달하고, 관제에는 ESP32의 시간 기반 상태를 표시합니다. C가 CLOSE를 판단한 경우 정상 4000ms 대기를 다시 시작하지 않습니다.
+
+새 Radar Emulator 재생을 시작할 때 Exhibit 실행에 `--exhibit-initial-sync`를
+명시하면 한 번 동기화합니다. `ModelDemo.ps1`에서는 `-InitialSync`를 사용합니다.
+B의 정적 모션 초기값과 UNKNOWN은 구동 근거로 쓰지 않습니다.
+
+Backend를 유지한 채 다음 PCR을 준비하려면 문을 실제로 닫고 관제의 CLOSED를 확인합니다.
+활성 관리자 제어권을 해제한 뒤
+재생을 중지해 Radar TCP 세션을 종료합니다. `ModelDemo.ps1`은 EOF 재연결을 활성화합니다.
+Backend 로그의 `waiting for CLOSED declaration between replays`와 `INHIBIT confirmed`를
+확인한 뒤, 문이 실제로 닫혀 있을 때만 두 물리 버튼을 함께 눌러 기존 CLOSED 선언을
+수행합니다. `ready for next replay`를 확인한 뒤 새 PCR을 처음부터 시작합니다.
+새 TCP 세션의 첫 프레임보다 선언이 늦으면 해당 세션에는 정상 제어만 복구됩니다.
+Radar Emulator의 일시정지나 반복이 동일 TCP 연결을 유지하면 새 승인 구간이 생기지
+않습니다. 재연결 한도는 확인된 새 재생을 시작할 때에만 새로 계산합니다. 단순
+재연결만으로는 한도가 초기화되거나 동기화가 반복되지 않습니다. 실물 초기 열림에는 1300ms를, 실물 초기 닫힘에는 정상 설정인 2350ms를 적용합니다.
+1150ms 초기 닫힘은 가상 모델 시험에 사용합니다. S3-7 실물에서는 초기 열림과 C의
+일반 닫힘을 두 번 확인했습니다. 실물 검증에 사용한 이미지는 1150ms 후보를 포함했고,
+제출용 펌웨어는 실물 초기 닫힘을 2350ms로 제한합니다.
+
+닫힘 1000µs, 열림 2500µs, 전체 동작 2680/2350ms를 공통 설정으로 사용합니다. 영상에서 보이는 모델 상태는 센서로 측정한 위치와 구분합니다. 정상 종료 시 INHIBIT 확인 후 외부 전원을 분리합니다. [배선 및 Firmware Build·Flash](../firmware/boards/esp32_devkitc/README.md)
+
+경진대회 PowerShell 실행과 종료는 [실물 시연 가이드](../deploy/exhibit/RUNBOOK.md)를 참조합니다.

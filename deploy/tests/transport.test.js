@@ -171,6 +171,23 @@ test('configuration and payload validation preserve v7 bytes', () => {
   assert.throws(() => createRelay({ key: '', port: 0 }));
   const text = snapshot(9007199254740991).replace('9007199254740991', '9007199254740993');
   assert.equal(snapshotText(Buffer.from(text), false, 65536), text);
+  const withLost = fields => {
+    const value = JSON.parse(snapshot());
+    value.passengers.push({ ...value.passengers[0], id: 2, ...fields });
+    return JSON.stringify(value, null, 2);
+  };
+  for (const display_alpha of [0, 0.58, 1]) {
+    const wire = withLost({ lost: true, display_alpha });
+    assert.equal(snapshotText(Buffer.from(wire), false, 65536), wire);
+  }
+  for (const fields of [
+    { lost: true }, { display_alpha: 0.5 }, { lost: false, display_alpha: 0.5 },
+    { lost: 1, display_alpha: 0.5 }, { lost: true, display_alpha: '0.5' },
+    { lost: true, display_alpha: null }, { lost: true, display_alpha: -0.1 },
+    { lost: true, display_alpha: 1.1 }, { lost: true, display_alpha: 0.5, extra: 1 }
+  ]) assert.throws(() => snapshotText(Buffer.from(withLost(fields)), false, 65536));
+  const overflowAlpha = withLost({ lost: true, display_alpha: 1 }).replace('"display_alpha": 1', '"display_alpha": 1e400');
+  assert.throws(() => snapshotText(Buffer.from(overflowAlpha), false, 65536));
   // Match Backend isSnapshot's existing v7 fields; preserve original text.
   for (const door of ['UNKNOWN', 'OPEN', 'CLOSED', 'OPENING', 'CLOSING']) {
     for (const command of [null, 'OPEN', 'HOLD', 'CLOSE']) {
@@ -300,6 +317,16 @@ test('Fake Backend -> Bridge -> Relay, restart recovery and shutdown timers', { 
   const v = await connect(t, `ws://127.0.0.1:${relayPort}/radar`, { headers: proxyHeaders });
   for (const c of fake.clients) c.send(snapshot(50));
   await until(() => v.messages.length === 1, 'end-to-end');
+  assert.equal(v.messages[0], snapshot(50));
+  const viewer = await connect(t, `ws://127.0.0.1:${relayPort}/radar`, { headers: proxyHeaders });
+  await until(() => viewer.messages.length === 1, 'cached legacy snapshot');
+  const payload = JSON.parse(snapshot(75));
+  Object.assign(payload.passengers[0], { lost: true, display_alpha: 0.58 });
+  const displayed = JSON.stringify(payload, null, 2);
+  for (const c of fake.clients) c.send(displayed);
+  await until(() => v.messages.length === 2 && viewer.messages.length === 2, 'end-to-end LOST');
+  assert.equal(v.messages[1], displayed);
+  assert.equal(viewer.messages[1], displayed);
   v.send('{"door_command":"CLOSE"}');
   await until(() => relay.stats.ignoredCommands === 1, 'ignored command'); assert.equal(fakeCommands, 0);
   await relay.stop();
@@ -430,8 +457,8 @@ function controlResults(ws) {
   return ws.messages.map(line => JSON.parse(line));
 }
 
-function expectControl(ws, predicate, label) {
-  return until(() => controlResults(ws).some(predicate), label, 4500).then(() => controlResults(ws).find(predicate));
+function expectControl(ws, predicate, label, waitMs = 4500) {
+  return until(() => controlResults(ws).some(predicate), label, waitMs).then(() => controlResults(ws).find(predicate));
 }
 
 function operatorRequest(r, ws, command) {
@@ -787,6 +814,264 @@ if (process.env.ELEVSAFE_TEST_BACKEND && process.env.ELEVSAFE_TEST_FOV_EMULATOR)
 }
 
 if (process.env.ELEVSAFE_TEST_BACKEND) {
+  for (const exhibit of [false, true]) test(exhibit
+    ? 'WSS tabletop model publishes estimated endpoints and owns the automatic close dwell'
+    : 'WSS timed Virtual MCU publishes each applied command and keeps estimated endpoints private',
+  { timeout: 40000 }, async t => {
+    const tcp = net.createServer();
+    const connected = once(tcp, 'connection');
+    registerCleanup(t, 'timed-demo-radar', async () => {
+      if (tcp.listening) await new Promise(resolve => tcp.close(resolve));
+    });
+    tcp.listen(0, '127.0.0.1');
+    await once(tcp, 'listening');
+    const probe = await startServer(t, 'timed-demo-backend-port');
+    const port = probe.address().port;
+    await serverStops.get(probe)();
+    const r = await controlRelayFixture(t);
+    const config = path.join(__dirname, '../../backend/tests/data/signal_integration.cfg');
+    const backend = loggedChild(t, 'timed-feedback-backend', process.env.ELEVSAFE_TEST_BACKEND,
+      ['127.0.0.1', String(tcp.address().port), '--signal-config', config, '--websocket', '--ws-port', String(port),
+        '--emulator-door-sim', '--ws-periodic-snapshot',
+        exhibit ? '--model-exhibit-virtual' : '--model-feedback-demo-virtual', '--ws-remote-control',
+        ...(exhibit ? ['--lost-display', '--danger-display-stabilization'] : [])],
+      { CONTROL_LOCAL_TOKEN: r.localToken });
+    await until(() => backend.output().includes('[ws] listening '), 'timed Backend listening', 5000);
+    const [peer] = await connected;
+    peer.on('error', () => {});
+    registerCleanup(t, 'timed-demo-radar-peer', () => peer.destroy());
+    const local = 'ws://127.0.0.1:' + port;
+    const via = 'wss://' + r.host;
+    const direct = await connect(t, local + '/radar');
+    const viewer = await connect(t, via + '/radar', { ca: r.tls.cert, headers: r.headers });
+    const { ws: operator } = await r.browser();
+    managedBridge(t, { localUrl: local + '/radar', remoteUrl: via + '/ingest?key=' + r.key,
+      reconnectMs: 80, ca: r.tls.cert, control: { remoteUrl: via + '/control-link',
+        localUrl: local + '/control-local', bridgeToken: r.bridgeToken, localToken: r.localToken, ca: r.tls.cert } });
+    let frame = 100;
+    const timer = setInterval(() => {
+      if (peer.destroyed) return;
+      const packet = Buffer.alloc(52);
+      packet.writeUInt32LE(2882356001, 4);
+      packet.writeUInt32LE(16, 16);
+      packet.writeBigUInt64LE(578437695752307201n, 36);
+      packet.writeUInt32LE(frame++, 44);
+      peer.write(packet);
+    }, 100);
+    registerCleanup(t, 'timed-demo-feed', () => clearInterval(timer));
+    await ready(r);
+    if (exhibit) {
+      assert.match(backend.output(), /IDENTITY v=2 device=1 fw=514 flags=/);
+      await expectControl(viewer, m => m.door_state === 'CLOSED' && m.door_command == null,
+        'initial declared CLOSED');
+    }
+    let estimated = 0;
+    for (const [command, motion] of [['OPEN', 'OPENING'], ['HOLD', exhibit ? 'OPEN' : 'UNKNOWN'], ['CLOSE', 'CLOSING']]) {
+      operatorRequest(r, operator, command);
+      await outcome(r, 'APPLIED');
+      const applied = await expectControl(viewer, m => m.door_state === motion &&
+        m.door_command === command, 'hardware output event for ' + command);
+      await expectControl(direct, m => m.door_command === command, 'local output event for ' + command);
+      assert.deepEqual(Object.keys(applied).sort(), ['door_command', 'door_state', 'passengers', 'timestamp', 'timestamp_us']);
+      ++estimated;
+      await until(() => (backend.output().match(/TARGET_ESTIMATED/g) || []).length >= estimated,
+        'device estimated completion of ' + command, 5000);
+      const endpoint = exhibit ? (command === 'CLOSE' ? 'CLOSED' : 'OPEN') : 'UNKNOWN';
+      await expectControl(viewer, m => m.timestamp_us >= applied.timestamp_us &&
+        m.door_state === endpoint && m.door_command === null, 'estimated endpoint after ' + command);
+    }
+    const snapshots = controlResults(viewer);
+    for (const command of ['OPEN', 'HOLD', 'CLOSE'])
+      assert.equal(snapshots.filter(m => m.door_command === command).length, 1);
+    assert.doesNotMatch(backend.output(), /\[model\] DONE/);
+    if (exhibit) {
+      for (const command of ['OPEN', 'CLOSE']) {
+        assert.match(backend.output(), new RegExp('ACK [^\\n]*cmd=' + command));
+        assert.match(backend.output(), new RegExp('ESTIMATED [^\\n]*cmd=' + command));
+      }
+    }
+    assert.equal((backend.output().match(/OUTPUT_APPLIED/g) || []).length, 3);
+    assert.equal((backend.output().match(/TARGET_ESTIMATED/g) || []).length, 3);
+    if (exhibit) {
+      operatorRequest(r, operator, 'OPEN');
+      await outcome(r, 'APPLIED');
+      const opened = await expectControl(viewer, m => m.door_state === 'OPEN' && m.door_command === null &&
+        m.timestamp_us > snapshots[snapshots.length - 1].timestamp_us, 'new OPEN estimated');
+      const openedAt = performance.now();
+      await expectControl(viewer, m => m.door_state === 'CLOSING' && m.door_command === 'CLOSE' &&
+        m.timestamp_us > opened.timestamp_us, 'Backend dwell CLOSE', 8000);
+      assert.ok(performance.now() - openedAt >= 3700, 'the Backend does not close early');
+      await expectControl(viewer, m => m.door_state === 'CLOSED' && m.door_command == null &&
+        m.timestamp_us > opened.timestamp_us, 'automatic CLOSE estimated endpoint', 5500);
+    }
+    clearInterval(timer);
+    peer.end();
+    assert.equal((await backend.finished).code, 0);
+    assert.match(backend.output(), /INHIBIT confirmed/);
+  });
+
+  for (const operatorTakesOver of [false, true]) test(operatorTakesOver
+    ? 'Exhibit stops initial sync when the Relay administrator takes over'
+    : 'Exhibit synchronizes one observed replay opening, then returns to normal dwell', { timeout: 24000 }, async t => {
+    const radar = net.createServer();
+    const connected = once(radar, 'connection');
+    radar.listen(0, '127.0.0.1');
+    await once(radar, 'listening');
+    registerCleanup(t, 'initial-sync-radar', () => new Promise(resolve => radar.close(resolve)));
+    const probe = await startServer(t, 'initial-sync-backend-port');
+    const port = probe.address().port;
+    await serverStops.get(probe)();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'elevsafe-sync-'));
+    registerCleanup(t, 'initial-sync-config', () => fs.rmSync(directory, { recursive: true, force: true }));
+    const config = path.join(directory, 'signal.cfg');
+    fs.writeFileSync(config, fs.readFileSync(path.join(__dirname, '../../backend/tests/data/signal_integration.cfg'), 'utf8') +
+      '\ndoor_state.motion_enable = 1\ndoor_state.motion.initial = OPEN\ndoor_state.motion.on = 20\ndoor_state.motion.off = 1\n');
+    const relay = operatorTakesOver ? await controlRelayFixture(t) : null;
+    const backend = loggedChild(t, 'initial-sync-backend', process.env.ELEVSAFE_TEST_BACKEND,
+      ['127.0.0.1', String(radar.address().port), '--signal-config', config, '--websocket',
+        '--ws-port', String(port), '--emulator-door-sim', '--model-exhibit-virtual', '--exhibit-initial-sync',
+        ...(relay ? ['--ws-remote-control'] : [])], relay ? { CONTROL_LOCAL_TOKEN: relay.localToken } : {});
+    await until(() => backend.output().includes('[ws] listening '), 'sync Backend listening', 5000);
+    const [peer] = await connected;
+    peer.on('error', () => {});
+    registerCleanup(t, 'initial-sync-peer', () => peer.destroy());
+    const viewer = await connect(t, 'ws://127.0.0.1:' + port + '/radar');
+    let operator;
+    if (relay) {
+      const local = 'ws://127.0.0.1:' + port;
+      const via = 'wss://' + relay.host;
+      ({ ws: operator } = await relay.browser());
+      managedBridge(t, { localUrl: local + '/radar', remoteUrl: via + '/ingest?key=' + relay.key,
+        reconnectMs: 80, ca: relay.tls.cert, control: { remoteUrl: via + '/control-link',
+          localUrl: local + '/control-local', bridgeToken: relay.bridgeToken, localToken: relay.localToken,
+          ca: relay.tls.cert } });
+    }
+    let frame = 100;
+    let doppler = 0;
+    const timer = setInterval(() => {
+      if (peer.destroyed) return;
+      const count = doppler ? 40 : 0;
+      const packet = Buffer.alloc(52 + count * 24);
+      packet.writeUInt32LE(2882356001, 4);
+      packet.writeUInt32LE(16 + count * 24, 16);
+      packet.writeBigUInt64LE(578437695752307201n, 36);
+      packet.writeUInt32LE(frame++, 44);
+      packet.writeUInt32LE(count, 48);
+      for (let i = 0; i < count; ++i) {
+        const offset = 52 + i * 20;
+        packet.writeFloatLE(0.25, offset);
+        packet.writeFloatLE(0.1, offset + 4);
+        packet.writeFloatLE(2.0, offset + 8);
+        packet.writeFloatLE(doppler, offset + 12);
+        packet.writeFloatLE(10, offset + 16);
+        packet.writeInt32LE(255, 52 + count * 20 + i * 4);
+      }
+      peer.write(packet);
+    }, 55);
+    registerCleanup(t, 'initial-sync-feed', () => clearInterval(timer));
+    await expectControl(viewer, m => m.door_state === 'CLOSED' && !m.door_command, 'initial hardware reference');
+    if (relay) await ready(relay);
+    await delay(420);
+    assert.doesNotMatch(backend.output(), /\[initial-sync\] submitted/, 'configuration seed did not actuate');
+    doppler = 0.6;
+    await until(() => backend.output().includes('[initial-sync] submitted command=OPEN fast=0'), 'opening observation');
+    await expectControl(viewer, m => m.door_state === 'OPENING' && m.door_command === 'OPEN', 'normal speed applied');
+    if (relay) {
+      operatorRequest(relay, operator, 'HOLD');
+      await outcome(relay, 'APPLIED');
+      doppler = 0;
+      await until(() => backend.output().includes('[initial-sync] cancelled'), 'authorized administrator cancels sync');
+      await expectControl(viewer, m => m.door_command === 'HOLD', 'manual HOLD published');
+      await delay(450);
+      assert.equal((backend.output().match(/\[initial-sync\] submitted/g) || []).length, 1);
+      clearInterval(timer);
+      peer.end();
+      assert.equal((await backend.finished).code, 0);
+      return;
+    }
+    doppler = 0;
+    await until(() => backend.output().includes('[initial-sync] submitted command=OPEN fast=1'), 'endpoint profile update');
+    await until(() => backend.output().includes('[initial-sync] complete endpoint=OPEN'), 'matching sync completion', 5000);
+    const opened = await expectControl(viewer, m => m.door_state === 'OPEN' && !m.door_command, 'open estimate');
+    const openedAt = performance.now();
+    await expectControl(viewer, m => m.timestamp_us > opened.timestamp_us && m.door_command === 'CLOSE', 'normal dwell CLOSE', 7500);
+    assert.ok(performance.now() - openedAt >= 3700, 'automatic dwell starts on sync completion');
+    await expectControl(viewer, m => m.timestamp_us > opened.timestamp_us && m.door_state === 'CLOSED',
+      'normal close estimate', 5500);
+    doppler = 0.6;
+    await delay(450);
+    doppler = 0;
+    await delay(350);
+    assert.equal((backend.output().match(/\[initial-sync\] submitted/g) || []).length, 2, 'later B frames do not restart sync');
+    clearInterval(timer);
+    peer.end();
+    assert.equal((await backend.finished).code, 0);
+    assert.match(backend.output(), /INHIBIT confirmed/);
+  });
+
+  test('Exhibit requires a CLOSED declaration after a Radar reconnect', { timeout: 15000 }, async t => {
+    const radar = net.createServer();
+    const sockets = new Set();
+    radar.on('connection', peer => {
+      sockets.add(peer);
+      peer.on('error', () => {});
+      peer.on('close', () => sockets.delete(peer));
+    });
+    radar.listen(0, '127.0.0.1');
+    await once(radar, 'listening');
+    registerCleanup(t, 'replay-radar', async () => {
+      for (const peer of sockets) peer.destroy();
+      if (radar.listening) await new Promise(resolve => radar.close(resolve));
+    });
+    const portProbe = await startServer(t, 'replay-backend-port');
+    const port = portProbe.address().port;
+    await serverStops.get(portProbe)();
+    const first = once(radar, 'connection');
+    const config = path.join(__dirname, '../../backend/tests/data/signal_integration.cfg');
+    const backend = loggedChild(t, 'replay-backend', process.env.ELEVSAFE_TEST_BACKEND,
+      ['127.0.0.1', String(radar.address().port), '--signal-config', config, '--websocket',
+        '--ws-port', String(port), '--ws-periodic-snapshot', '--emulator-door-sim',
+        '--model-exhibit-virtual', '--exhibit-initial-sync', '--radar-reconnect', '--radar-reconnect-eof']);
+    await until(() => backend.output().includes('[ws] listening '), 'replay Backend listening', 5000);
+    const [peer] = await first;
+    let frame = 100;
+    const send = (socket, count) => {
+      if (socket.destroyed) return;
+      const packet = Buffer.alloc(52 + count * 24);
+      packet.writeUInt32LE(2882356001, 4);
+      packet.writeUInt32LE(16 + count * 24, 16);
+      packet.writeBigUInt64LE(578437695752307201n, 36);
+      packet.writeUInt32LE(frame++, 44);
+      packet.writeUInt32LE(count, 48);
+      for (let i = 0; i < count; ++i) {
+        const offset = 52 + i * 20;
+        packet.writeFloatLE(0.25, offset);
+        packet.writeFloatLE(-0.8, offset + 4);
+        packet.writeFloatLE(1, offset + 8);
+        packet.writeFloatLE(10, offset + 16);
+        packet.writeInt32LE(255, 52 + count * 20 + i * 4);
+      }
+      socket.write(packet);
+    };
+    const closed = setInterval(send, 50, peer, 0);
+    registerCleanup(t, 'replay-first-feed', () => clearInterval(closed));
+    await until(() => backend.output().includes('[initial-sync] complete endpoint=CLOSED'), 'first replay CLOSED');
+    const reconnect = once(radar, 'connection');
+    clearInterval(closed);
+    peer.end();
+    const [newPeer] = await reconnect;
+    frame = 100;
+    const open = setInterval(send, 50, newPeer, 40);
+    registerCleanup(t, 'replay-second-feed', () => clearInterval(open));
+    await until(() => backend.output().includes('estimated_door_state=OPEN'), 'second replay observes OPEN');
+    await delay(300);
+    const output = backend.output();
+    assert.match(output, /waiting for CLOSED declaration between replays/);
+    assert.match(output, /INHIBIT confirmed/);
+    assert.doesNotMatch(output, /armed for replay session=2|submitted command=OPEN|OUTPUT_APPLIED/);
+    clearInterval(open);
+  });
+
   test('remote CLOSE overrides live C HOLD and blocks local reversal until completion', { timeout: 18000 }, async t => {
     const tcp = net.createServer();
     const radarConnection = once(tcp, 'connection');

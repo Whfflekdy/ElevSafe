@@ -48,6 +48,23 @@ DoorStateConfig DoorStateConfig::fromConfig(const Config& cfg) {
     if (init == "OPEN")         c.motion_initial = DoorState::OPEN;
     else if (init == "CLOSED")  c.motion_initial = DoorState::CLOSED;
     else if (init != "UNKNOWN") c.motion_initial_ok = false;   // 오타 등은 설정 오류로
+
+    // (2-1) 사람 통과로 열림 바로잡기
+    c.passage_enabled = cfg.getFloat("door_state.passage_enable", 0.0f) != 0.0f;
+    c.passage_x = cfg.getFloat("door_state.passage.x", c.passage_x);
+    c.passage_cabin_y = cfg.getFloat("door_state.passage.cabin_y", c.passage_cabin_y);
+    c.passage_hall_y = cfg.getFloat("door_state.passage.hall_y", c.passage_hall_y);
+    c.passage_min_points = static_cast<int>(cfg.getFloat("door_state.passage.min_points", static_cast<float>(c.passage_min_points)));
+    c.passage_min_ztop = cfg.getFloat("door_state.passage.min_ztop", c.passage_min_ztop);
+    c.passage_gate = cfg.getFloat("door_state.passage.gate", c.passage_gate);
+    c.passage_max_gap_s = cfg.getFloat("door_state.passage.max_gap_s", c.passage_max_gap_s);
+    c.passage_cross_s = cfg.getFloat("door_state.passage.cross_s", c.passage_cross_s);
+    c.passage_hall_frames = static_cast<int>(cfg.getFloat("door_state.passage.hall_frames", static_cast<float>(c.passage_hall_frames)));
+    c.passage_hall_min_s = cfg.getFloat("door_state.passage.hall_min_s", c.passage_hall_min_s);
+    c.passage_real_ratio = cfg.getFloat("door_state.passage.real_ratio", c.passage_real_ratio);
+    c.passage_mirror_y = cfg.getFloat("door_state.passage.mirror_y", c.passage_mirror_y);
+    c.passage_mirror_r = cfg.getFloat("door_state.passage.mirror_r", c.passage_mirror_r);
+    c.passage_mirror_min_points = static_cast<int>(cfg.getFloat("door_state.passage.mirror_min_points", static_cast<float>(c.passage_mirror_min_points)));
     return c;
 }
 
@@ -58,6 +75,12 @@ DoorStateEstimator::DoorStateEstimator(const DoorStateConfig& config) : config_(
 void DoorStateEstimator::seed(DoorState s) {
     if (!config_.motion_enabled || motion_seen_) return;
     if (s == DoorState::OPEN || s == DoorState::CLOSED) state_ = s;
+}
+
+DoorState DoorStateEstimator::markPassage() {
+    if (!config_.motion_enabled || !config_.passage_enabled || moving_) return state_;
+    if (state_ == DoorState::CLOSED || state_ == DoorState::UNKNOWN) state_ = DoorState::OPEN;
+    return state_;
 }
 
 DoorState DoorStateEstimator::updateView(std::size_t n) {

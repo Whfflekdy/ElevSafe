@@ -239,7 +239,11 @@ namespace
         acceptor.listen(8);
         acceptor.non_blocking(true);
         std::cout << "READY port=" << acceptor.local_endpoint().port() << std::endl;
-        const auto deadline = Clock::now() + std::chrono::seconds(8);
+        const auto readyAt = Clock::now();
+        const auto deadline = readyAt + std::chrono::seconds(8);
+        const auto sinceReady = [&] {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - readyAt).count();
+        };
         net::ip::tcp::socket peer(io);
         boost::system::error_code error;
         for (;;)
@@ -251,12 +255,14 @@ namespace
             expect(Clock::now() < deadline, "fixture accept timeout");
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
+        std::cout << "ACCEPTED elapsed_ms=" << sinceReady() << " peer_port=" << peer.remote_endpoint().port() << std::endl;
         while (!std::filesystem::exists(gate))
         {
             expect(Clock::now() < deadline, "fixture gate timeout");
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         net::write(peer, net::buffer(bytes));
+        std::cout << "SENT bytes=" << bytes.size() << " elapsed_ms=" << sinceReady() << std::endl;
         if (std::string_view(ending) == "rst")
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -278,7 +284,7 @@ namespace
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         }
-        std::cout << "DONE " << ending << std::endl;
+        std::cout << "DONE " << ending << " elapsed_ms=" << sinceReady() << std::endl;
         return 0;
     }
 }

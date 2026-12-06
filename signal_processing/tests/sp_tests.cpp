@@ -1,5 +1,6 @@
 // sp_tests.cpp
 // 신호처리 단위 테스트. 데이터 파일 없이 코드 안에서 점을 만들어 확인한다.
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
@@ -310,6 +311,112 @@ void testGhostFilter() {
     EXPECT(!g.isGhost(cl(0.37f, 0.30f, 33)));     // 문턱 띠 밖(캐빈 쪽)은 크기 규칙만
 }
 
+// 사람 통과로 열림 바로잡기 (12/2, 6차 S3-5_t03: 녹화 시작 때 이미 열린 문)
+Cluster personAt(float x, float y, int n = 80) {
+    Cluster k;
+    k.cx = x; k.cy = y; k.cz = 0.9f; k.z_top = 1.6f; k.num_points = n;
+    return k;
+}
+
+void testDoorPassage() {
+    DoorStateConfig c;
+    c.view_zone = {-0.44f, 0.44f, -2.88f, -0.18f, 0.1f, 2.1f};
+    c.motion_enabled = true;
+    c.motion_zone = {-0.6f, 0.6f, -0.18f, 0.27f, 1.8f, 2.4f};
+    c.motion_initial = DoorState::CLOSED;
+    const std::int64_t dt = 50000;   // 20 Hz
+
+    // 1) 캐빈 → 승강장으로 걸어 나감 (0.6 → −2.0, 1 m/s) → 통과
+    c.passage_enabled = true;
+    {
+        PassageTracker pt;
+        bool passed = false;
+        std::int64_t t = 0;
+        for (float y = 0.6f; y >= -2.0f; y -= 0.05f, t += dt)
+            passed = pt.update({personAt(0.0f, y)}, t, c) || passed;
+        EXPECT(passed);
+    }
+    // 1-1) 승강장 → 캐빈 탑승 (−2.0 → 0.6) → 통과
+    {
+        PassageTracker pt;
+        bool passed = false;
+        std::int64_t t = 0;
+        for (float y = -2.0f; y <= 0.6f; y += 0.05f, t += dt)
+            passed = pt.update({personAt(0.0f, y)}, t, c) || passed;
+        EXPECT(passed);
+    }
+    // 2) 닫힌 문: 사람이 문에 다가갔다 돌아감 + 거울상(문짝 면 −0.15 대칭) → 통과 아님
+    {
+        PassageTracker pt;
+        bool passed = false;
+        std::int64_t t = 0;
+        auto step = [&](float y) {
+            const float ghost = 2.0f * c.passage_mirror_y - y;
+            passed = pt.update({personAt(0.0f, y), personAt(0.0f, ghost, 40)}, t, c) || passed;
+            t += dt;
+        };
+        for (float y = 0.8f; y >= 0.05f; y -= 0.05f) step(y);
+        for (float y = 0.05f; y <= 0.8f; y += 0.05f) step(y);
+        EXPECT(!passed);
+    }
+    // 2-1) 닫힌 문 앞에 선 사람(y +0.2)과 거울상(y −0.5)이 붙었다 떨어짐, 사람이 4프레임마다 한 번 빠짐 → 통과 아님
+    {
+        PassageTracker pt;
+        bool passed = false;
+        std::int64_t t = 0;
+        for (int i = 0; i < 120; ++i, t += dt) {
+            const float y = (i % 20 < 10) ? 0.2f : 0.05f;            // 문 쪽으로 다가갔다 물러남
+            const float ghost = 2.0f * c.passage_mirror_y - y;
+            std::vector<Cluster> f;
+            if (i % 4 != 0) f.push_back(personAt(0.0f, y));        // 가끔 빠짐
+            f.push_back(personAt(0.0f, ghost, 40));
+            if (i % 20 == 9) f.push_back(personAt(0.0f, -0.10f)); // 둘이 붙은 다리
+            passed = pt.update(f, t, c) || passed;
+        }
+        EXPECT(!passed);
+    }
+    // 3) 승강장 쪽에만 서 있는 사람(문 열린 채 대기) → 캐빈 쪽을 안 지났으니 통과 아님
+    {
+        PassageTracker pt;
+        bool passed = false;
+        for (int i = 0; i < 40; ++i) passed = pt.update({personAt(0.1f, -0.9f)}, i * dt, c) || passed;
+        EXPECT(!passed);
+    }
+    // 4) 추정기: 꺼져 있으면 그대로, 켜면 CLOSED → OPEN, 움직이는 중에는 안 바꿈
+    {
+        DoorStateConfig off = c;  off.passage_enabled = false;
+        DoorStateEstimator d0(off);
+        EXPECT(d0.markPassage() == DoorState::CLOSED);
+
+        DoorStateEstimator d(c);
+        EXPECT(d.markPassage() == DoorState::OPEN);
+        for (int i = 0; i < 10; ++i) d.update(doorLeafPoints(30, -0.15f));   // 닫히는 중
+        EXPECT(d.state() == DoorState::CLOSING);
+        EXPECT(d.markPassage() == DoorState::CLOSING);
+        for (int i = 0; i < 20; ++i) d.update(Frame{});
+        EXPECT(d.state() == DoorState::CLOSED);
+    }
+}
+
+// 문짝 규칙 (12/2): 문 앞 머리 2.05 이상 + 높이 중앙값 1.9 이상만 문짝
+void testGhostDoorLeaf() {
+    GhostFilterConfig g;
+    g.enabled = true;
+    Cluster leaf;  leaf.cx = 0.2f; leaf.cy = -0.38f; leaf.z_top = 2.09f; leaf.z_p50 = 2.0f; leaf.z_p10 = 1.8f;
+    leaf.num_points = 250;
+    Cluster merged = leaf;  merged.z_p50 = 1.42f;                  // 사람과 문짝이 붙음 → 남김
+    Cluster merged2 = leaf; merged2.z_p10 = 1.05f;                 // 문짝 점이 더 많아도 다리 점이 있으면 남김
+    Cluster tall = leaf;    tall.z_top = 1.95f; tall.z_p50 = 1.6f;  // 키 큰 사람 → 남김
+    Cluster far = leaf;     far.cy = 1.0f;                          // 문 앞이 아님 → 남김
+    EXPECT(!g.isGhost(leaf));             // 꺼져 있으면 그대로
+    g.door_leaf = true;
+    EXPECT(g.isGhost(leaf));
+    EXPECT(!g.isGhost(merged));
+    EXPECT(!g.isGhost(merged2));
+    EXPECT(!g.isGhost(tall));
+    EXPECT(!g.isGhost(far));
+}
+
 void run(const char* name, void (*fn)()) {
     const int before = g_failed;
     fn();
@@ -333,5 +440,7 @@ int main() {
     run("문 상태: 닫히다가 다시 열림", testDoorMotionReopen);
     run("문 상태: 시작 상태·재연결 이어받기", testDoorMotionInitialAndSeed);
     run("유령 거르기: 크기·위치·HALL 문·문턱 띠", testGhostFilter);
+    run("문 상태: 사람 통과로 열림 바로잡기", testDoorPassage);
+    run("유령 거르기: 문짝 (머리·높이 중앙값)", testGhostDoorLeaf);
     return g_failed == 0 ? 0 : 1;
 }

@@ -1,6 +1,6 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$BackendExe, [Parameter(Mandatory)][string]$SignalConfig, [switch]$EmulatorDoorSim, [switch]$DoorArbitration, [switch]$AutoCycle, [switch]$PeriodicSnapshot, [switch]$PeriodicReconnect, [switch]$PeriodicIdle,
-    [ValidateSet('CLOSED','OPEN','UNKNOWN')][string]$SeedInitial)
+param([Parameter(Mandatory)][string]$BackendExe, [Parameter(Mandatory)][string]$SignalConfig, [switch]$EmulatorDoorSim, [switch]$DoorArbitration, [switch]$AutoCycle, [switch]$ModelVirtual, [switch]$ModelFeedback, [switch]$PeriodicSnapshot, [switch]$PeriodicReconnect, [switch]$PeriodicIdle,
+    [ValidateSet('CLOSED','OPEN','UNKNOWN')][string]$SeedInitial, [switch]$LostDisplay, [switch]$DangerDisplayStabilization)
 $ErrorActionPreference = 'Stop'
 $BackendExe = (Resolve-Path -LiteralPath $BackendExe).Path
 $SignalConfig = (Resolve-Path -LiteralPath $SignalConfig).Path
@@ -64,7 +64,7 @@ function Receive-Text($socket, $cancel) {
     $task = $socket.ReceiveAsync([ArraySegment[byte]]::new($bytes), $cancel.Token)
     Read-TextResult $task $bytes
 }
-$listener=$null; $peer=$null; $child=$null; $first=$null; $second=$null; $console=$null
+$listener=$null; $peer=$null; $child=$null; $first=$null; $second=$null
 $stdout=Join-Path $logs 'stdout.log'; $stderr=Join-Path $logs 'stderr.log'; $stage='setup'
 try {
     $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
@@ -79,41 +79,15 @@ try {
     $arguments=@($radarHost,"$radarPort",'--signal-config',('"'+$SignalConfig+'"'),'--websocket','--ws-port',"$wsPort")
     if ($EmulatorDoorSim) { $arguments+=@('--emulator-door-sim','--radar-reconnect','--radar-reconnect-eof') }
     if ($AutoCycle) { $arguments+='--emulator-auto-cycle' }
+    if ($ModelVirtual) { $arguments+='--model-virtual' }
+    if ($ModelFeedback) { $arguments+='--model-feedback-virtual' }
     if ($PeriodicSnapshot) { $arguments+='--ws-periodic-snapshot' }
+    if ($LostDisplay) { $arguments+='--lost-display' }
+    if ($DangerDisplayStabilization) { $arguments+='--danger-display-stabilization' }
     if ($PeriodicReconnect) { $arguments+=@('--radar-reconnect','--radar-reconnect-eof') }
     if ($PeriodicIdle) { $arguments+=@('--radar-reconnect','--radar-idle-timeout-ms','1800') }
     if ($SeedInitial) { $arguments+=@('--radar-reconnect','--radar-idle-timeout-ms','1500') }
-    if ($PeriodicSnapshot) {
-        # MSVC buffers redirected stdout. Give the Backend a console so its existing
-        # frame log is visible before EOF; keep stderr and the actual Backend exit code.
-        $launch=Join-Path $logs 'launch.clixml'
-        $pidFile=Join-Path $logs 'backend.pid'
-        @{Exe=$BackendExe; Args=$arguments; Err=$stderr; PidFile=$pidFile} | Export-Clixml -LiteralPath $launch
-        $script='$s=Import-Clixml -LiteralPath '''+$launch.Replace("'","''")+'''; '+
-            '$p=Start-Process -FilePath $s.Exe -ArgumentList $s.Args -NoNewWindow -RedirectStandardError $s.Err -PassThru; '+
-            '[IO.File]::WriteAllText($s.PidFile,[string]$p.Id); $p.WaitForExit()'
-        $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
-        $info=[Diagnostics.ProcessStartInfo]::new("$env:SystemRoot/System32/conhost.exe",
-            "--headless --width 400 -- powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded")
-        $info.UseShellExecute=$false
-        $info.CreateNoWindow=$true
-        $info.RedirectStandardInput=$true # An immediate stdin EOF closes the pseudoconsole.
-        $info.RedirectStandardOutput=$true
-        $outputFile=[IO.FileStream]::new($stdout,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::ReadWrite,1)
-        $console=[Diagnostics.Process]::Start($info)
-        $copy=$console.StandardOutput.BaseStream.CopyToAsync($outputFile)
-        $start=[Diagnostics.Stopwatch]::StartNew()
-        do {
-            if (Test-Path -LiteralPath $pidFile) {
-                $backendPid=[IO.File]::ReadAllText($pidFile)
-                if ($backendPid -match '^\d+$') { $child=Get-Process -Id ([int]$backendPid); break }
-            }
-            if ($console.HasExited -or $start.ElapsedMilliseconds -ge 6000) { throw 'Backend console startup failed' }
-            Start-Sleep -Milliseconds 10
-        } while ($true)
-    } else {
-        $child=Start-Process -FilePath $BackendExe -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    }
+    $child=Start-Process -FilePath $BackendExe -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     $null=$child.Handle
     Write-Host "START PID=$($child.Id) radar=$radarPort ws=$wsPort UTC=$([DateTime]::UtcNow.ToString('o')) logs=$logs"
     $stage='radar.accept'
@@ -458,6 +432,7 @@ try {
     if ($DoorArbitration -or $AutoCycle) {
         $script:arbFrame=100
         $script:arbTime=-1
+        $script:feedbackApprovals=0
         function Next-Radar([single]$y) {
             # Pace observations beyond the Snapshot limiter so the fixture can observe each one.
             Start-Sleep -Milliseconds 125
@@ -466,6 +441,22 @@ try {
             $peer.GetStream().Write($bytes,0,$bytes.Length)
             do { $s=Read-SimSnapshot } while ($s.timestamp_us -le $script:arbTime)
             $script:arbTime=$s.timestamp_us
+            if ($ModelFeedback) {
+                # An approval is logged before the Radar snapshot. ACK can land
+                # on a later publication of that same observation.
+                $approvals=[regex]::Matches((Read-LiveLog $stderr),
+                    '\[model-feedback\] auto-approved session=1 source=C command=(HOLD|CLOSE)')
+                if ($approvals.Count -gt $script:feedbackApprovals) {
+                    if ($approvals.Count -ne ($script:feedbackApprovals + 1)) { throw 'Missed a C approval' }
+                    $script:feedbackApprovals=$approvals.Count
+                    $expected=$approvals[$approvals.Count-1].Groups[1].Value
+                    while ($null -eq $s.door_command) {
+                        $s=Read-SimSnapshot
+                        if ($s.timestamp_us -ne $script:arbTime) { throw 'ACK changed the Radar observation' }
+                    }
+                    if ($s.door_command -ne $expected) { throw "Expected ACK event $expected" }
+                }
+            }
             return $s
         }
         function Expect-SimState([string]$state, [string]$command) {
@@ -591,6 +582,30 @@ try {
         $null=Expect-SimState 'CLOSED' ''
         $s=Next-Radar 0.4
         if ($s.door_state -ne 'CLOSED' -or $null -ne $s.door_command) { throw 'Completed auto CLOSE replayed' }
+        if ($ModelVirtual -or $ModelFeedback) {
+            $stage='model.c-safety'
+            $log=Read-LiveLog $stderr
+            foreach ($command in @('HOLD','CLOSE')) {
+                if ($log -notmatch "\[door-sim\] C-request session=1 command=$command" -or
+                    $log -notmatch "\[(door-sim|model-feedback)\] auto-(applied|approved) session=1 source=C command=$command") {
+                    throw "C did not request and A did not apply $command"
+                }
+                $submission=[regex]::Match($log,"\[model\] SUBMIT session=(\d+) id=(\d+) cmd=$command source=3")
+                if (!$submission.Success) { throw "No device submission for automatic $command" }
+                $session=$submission.Groups[1].Value; $request=$submission.Groups[2].Value
+                if ($log -notmatch "\[model\] ACK boot=\d+ session=$session id=$request cmd=$command source=3") {
+                    throw "No matching device ACK for automatic $command"
+                }
+                if ($command -eq 'CLOSE' -and $log -notmatch "\[model\] DONE boot=\d+ session=$session id=$request cmd=CLOSE source=3 state=CLOSED .*limits=0,1") {
+                    throw 'No matching CLOSE DONE with closed limit'
+                }
+            }
+            if ($log -notmatch '\[model\] ACK .*cmd=HOLD source=3 state=HELD .*limits=1,0') {
+                throw 'Automatic HOLD did not retain the open limit'
+            }
+            Write-Host 'PASS C threshold HOLD and release CLOSE reached Virtual MCU'
+            return
+        }
 
         $stage='arbitration.stale-c-after-manual'
         Send-ManualAndComplete 'OPEN' 'OPENING' 'OPEN'
@@ -718,7 +733,8 @@ try {
 
     $stage='radar.send'
     $clock=[Diagnostics.Stopwatch]::StartNew()
-    for ($i=0; $i -lt 64; $i++) {
+    $frameCount=if($LostDisplay){78}else{70}
+    for ($i=0; $i -lt $frameCount; $i++) {
         # Intentional 20Hz input pacing, not a socket-error retry or workaround.
         $wait=50*$i-$clock.Elapsed.TotalMilliseconds
         if ($wait -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling($wait)) }
@@ -727,7 +743,7 @@ try {
         $peer.GetStream().Write($bytes,0,$bytes.Length)
     }
     $stage='websocket.receive'
-    $samples=[Collections.Generic.List[object]]::new(); $sawTrack=$false; $sawEmptyAfterTrack=$false
+    $samples=[Collections.Generic.List[object]]::new(); $sawTrack=$false; $sawLost=$false; $sawEmptyAfterTrack=$false
     for ($i=0; $i -lt 100; $i++) {
         $cancel=[Threading.CancellationTokenSource]::new(700)
         try {
@@ -745,19 +761,31 @@ try {
             if ($json.passengers.Count -ne 1 -or $json.passengers[0].id -ne 1 -or
                 [Math]::Abs($json.passengers[0].x-0.25) -gt 0.01 -or [Math]::Abs($json.passengers[0].y-0.8) -gt 0.01 -or
                 $json.passengers[0].state -ne 'INSIDE' -or $null -ne $json.passengers[0].safety_state) { throw 'C track mapping mismatch' }
-            $sawTrack=$true
-        } elseif ($sawTrack) { $sawEmptyAfterTrack=$true }
+            if ($json.passengers[0].PSObject.Properties['lost']) {
+                if (-not $LostDisplay -or -not $sawTrack -or
+                    $json.passengers[0].lost -isnot [bool] -or -not $json.passengers[0].lost -or
+                    $null -eq $json.passengers[0].display_alpha -or
+                    $json.passengers[0].display_alpha -lt 0 -or $json.passengers[0].display_alpha -gt 1) {
+                    throw 'Invalid LOST snapshot'
+                }
+                $sawLost=$true
+            } else {
+                if ($json.passengers[0].PSObject.Properties['display_alpha']) { throw 'CONFIRMED has alpha' }
+                $sawTrack=$true
+            }
+        } elseif ($sawTrack -and (-not $LostDisplay -or $sawLost)) { $sawEmptyAfterTrack=$true }
         $samples.Add($json)
     }
     if ($samples.Count -lt 12 -or $samples.Count -gt 40 -or -not $sawTrack -or -not $sawEmptyAfterTrack) { throw 'Missing tracking, empty frame, or rate limit' }
+    if ($LostDisplay -and -not $sawLost) { throw 'No visible LOST between CONFIRMED and expired observation' }
     $meanUs=($samples[$samples.Count-1].timestamp_us-$samples[0].timestamp_us)/($samples.Count-1)
     if ($meanUs -lt 80000 -or $meanUs -gt 250000) { throw 'Publish interval outside bounded 20Hz fixture expectation' }
     $stage='backend.exit'; $peer.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)
     if (-not $child.WaitForExit(4000)) { throw 'Backend did not exit on EOF' }
     $text=[IO.File]::ReadAllText($stdout)+[IO.File]::ReadAllText($stderr)
-    if ($child.ExitCode -ne 0 -or $text -notmatch '\[tracking-demo\] session=1 frames=64 snapshots=\d+ exit=0') { throw "Backend result missing/failed: $($child.ExitCode)" }
+    if ($child.ExitCode -ne 0 -or $text -notmatch "\[tracking-demo\] session=1 frames=$frameCount snapshots=\d+ exit=0") { throw "Backend result missing/failed: $($child.ExitCode)" }
     if ($text -match '10014|Signal frame failed') { throw 'Backend processing/socket failure; no retry' }
-    Write-Host "PASS frames=64 inputTargetHz=20 snapshots=$($samples.Count) meanSourceIntervalUs=$meanUs clients=2 trackingID=1 emptyAfterTrack=true silence=true EOF=true ExitCode=$($child.ExitCode)"
+    Write-Host "PASS frames=$frameCount inputTargetHz=20 snapshots=$($samples.Count) meanSourceIntervalUs=$meanUs clients=2 trackingID=1 visibleLost=$sawLost emptyAfterTrack=true silence=true EOF=true ExitCode=$($child.ExitCode)"
 } catch {
     Write-Host "FAIL stage=$stage error=$($_.Exception.ToString()) logs=$logs"
     foreach($path in @($stdout,$stderr)) { if(Test-Path $path) { Write-Host (Read-LiveLog $path) } }
@@ -775,11 +803,4 @@ try {
         }
         $child.Dispose()
     }
-    if ($console) {
-        try {
-            if (!$console.WaitForExit(2000)) { $console.Kill() }
-            if (!$copy.Wait(2000)) { throw 'Console log capture did not finish' }
-        } finally { $console.Dispose() }
-    }
-    if ($outputFile) { $outputFile.Dispose() }
 }

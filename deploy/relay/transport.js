@@ -29,8 +29,11 @@ function snapshotText(data, binary, maxBytes) {
         !oneOf(v.state, ['OUTSIDE', 'ENTERING', 'INSIDE', 'EXITING']) ||
         !oneOf(v.safety_state, [null, 'FALL', 'IMMOBILE']) ||
         (v.label !== undefined && typeof v.label !== 'string') ||
-        Object.keys(v).some(k => !['id', 'x', 'y', 'state', 'safety_state', 'label'].includes(k)))
+        Object.keys(v).some(k => !['id', 'x', 'y', 'state', 'safety_state', 'label', 'lost', 'display_alpha'].includes(k)))
       throw new Error('Invalid passenger');
+    if (('lost' in v || 'display_alpha' in v) &&
+        (v.lost !== true || !Number.isFinite(v.display_alpha) || v.display_alpha < 0 || v.display_alpha > 1))
+      throw new Error('Invalid LOST display fields');
   }
   return text; // Keep original timestamp digits and all bytes; never JSON.stringify(p).
 }
