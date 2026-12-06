@@ -690,6 +690,28 @@ namespace elevsafe
         return applied;
     }
 
+    bool WebSocketServer::applyRemoteDeviceDoor(const std::function<DeviceDoorResult(const ManualDoorRequest&,
+        const std::shared_ptr<const std::atomic_bool>&)>& consume, bool motionFinished)
+    {
+        auto& state = *m_impl;
+        if (!state.remoteControl) return false;
+        std::lock_guard lock(state.commandMutex);
+        auto& control = *state.remoteControl;
+        if (motionFinished) control.releasePriority();
+        const auto client = control.boundClient();
+        std::optional<RemoteDoorControl::Json> reply;
+        const bool busy = client && control.applyDevice(consume, reply);
+        if (control.hasPriority()) state.commands.clear();
+        if (reply) state.postControl(*client, std::move(*reply));
+        return busy;
+    }
+
+    bool WebSocketServer::remoteDoorHasPriority()
+    {
+        std::lock_guard lock(m_impl->commandMutex);
+        return m_impl->remoteControl && m_impl->remoteControl->hasPriority();
+    }
+
     std::optional<ManualDoorRequest> WebSocketServer::popCommand()
     {
         std::lock_guard lock(m_impl->commandMutex);

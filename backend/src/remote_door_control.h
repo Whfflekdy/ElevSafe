@@ -36,11 +36,11 @@ namespace elevsafe
             client_.reset();
             link_.clear();
             seen_.clear();
-            pending_.reset();
+            clearPending();
             releasePriority();
         }
 
-        bool hasPriority() const { return !owner_.empty(); }
+        bool hasPriority() const { return !owner_.empty() || (pending_ && pending_->deviceAuthorization); }
         void releasePriority() { owner_.clear(); }
 
         std::optional<std::uint64_t> boundClient() const
@@ -185,6 +185,34 @@ namespace elevsafe
             return applied;
         }
 
+        bool applyDevice(const std::function<DeviceDoorResult(const ManualDoorRequest&,
+                const std::shared_ptr<const std::atomic_bool>&)>& consume, std::optional<Json>& reply,
+            Wall::time_point wallNow = Wall::now(), Steady::time_point monoNow = Steady::now())
+        {
+            if (!pending_) return false;
+            if (reply = invalidate(); reply) return false;
+            if (expired(*pending_, wallNow, monoNow))
+            {
+                reply = release("EXPIRED", "REQUEST_EXPIRED");
+                return false;
+            }
+            if (!pending_->validated) return false;
+            if (!pending_->deviceAuthorization)
+                pending_->deviceAuthorization = std::make_shared<std::atomic_bool>(true);
+            switch (consume(pending_->request, pending_->deviceAuthorization))
+            {
+            case DeviceDoorResult::Pending: return true;
+            case DeviceDoorResult::Applied:
+                owner_ = std::move(pending_->operatorId);
+                reply = release("APPLIED", nullptr);
+                return true;
+            case DeviceDoorResult::Rejected:
+                reply = release("REJECTED", "DEVICE_REJECTED");
+                return false;
+            }
+            return false;
+        }
+
         static bool validToken(std::string_view token)
         {
             return token.size() >= 32 && token.size() <= 256 &&
@@ -210,6 +238,7 @@ namespace elevsafe
             Steady::time_point startedMono;
             Wall::time_point startedWall;
             bool validated = false;
+            std::shared_ptr<std::atomic_bool> deviceAuthorization;
         };
 
         static bool matchingRequest(const Json& msg, const ManualDoorRequest& request)
@@ -272,8 +301,14 @@ namespace elevsafe
         Json release(const char* status, const char* reason)
         {
             auto reply = result(pending_->request, status, reason);
-            pending_.reset();
+            clearPending();
             return reply;
+        }
+
+        void clearPending()
+        {
+            if (pending_ && pending_->deviceAuthorization) pending_->deviceAuthorization->store(false);
+            pending_.reset();
         }
 
         const std::chrono::milliseconds ttl_;
