@@ -12,6 +12,7 @@
 namespace elevsafe
 {
     // Maps B clusters to the detections consumed by C without reclustering.
+    DoorState toTrackingDoorState(sp::DoorState state);
     FrameDetections toTrackingDetections(const sp::PipelineResult& result);
     std::string trackingSnapshot(const sp::PipelineResult& result,
         const std::vector<TrackOutput>& tracks, std::chrono::system_clock::time_point publishedAt,

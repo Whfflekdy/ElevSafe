@@ -1,0 +1,52 @@
+menu "ElevSafe bench model"
+config ELEVSAFE_SERVO_OUTPUT
+    bool "Enable servo PWM for bench testing"
+    default n
+config ELEVSAFE_TIMED_DEMO
+    bool "Enable local open-loop timed demonstration"
+    default n
+
+if ELEVSAFE_TIMED_DEMO
+
+config ELEVSAFE_TIMED_CALIBRATED
+    bool "Bench pulse range calibrated and verified with servo unloaded"
+    depends on ELEVSAFE_SERVO_OUTPUT
+    default n
+
+config ELEVSAFE_INTEGRATED_DEMO
+    bool "Enable opt-in Backend feedback for the unloaded bench model"
+    depends on ELEVSAFE_TIMED_CALIBRATED && !ELEVSAFE_TIMED_NO_STOP
+    default n
+
+config ELEVSAFE_EXHIBIT_DEMO
+    bool "Enable opt-in two-button tabletop exhibit firmware"
+    depends on ELEVSAFE_TIMED_NO_STOP
+    default n
+
+config ELEVSAFE_SERVO_CALIBRATION_ONLY
+    bool "Local unloaded servo calibration using the two buttons"
+    depends on ELEVSAFE_SERVO_OUTPUT && ELEVSAFE_TIMED_NO_STOP
+    depends on !ELEVSAFE_TIMED_CALIBRATED && !ELEVSAFE_EXHIBIT_DEMO && !ELEVSAFE_INTEGRATED_DEMO
+    default n
+
+config ELEVSAFE_TIMED_NO_STOP
+    bool "Use normally-open STOP (open wire is indistinguishable from released)"
+    default n
+
+config ELEVSAFE_TIMED_OPEN_US
+    int "Open target pulse in microseconds"
+    range 1000 2000
+    default 1700
+
+config ELEVSAFE_TIMED_CLOSE_US
+    int "Close target pulse in microseconds"
+    range 1000 2000
+    default 1300
+
+config ELEVSAFE_TIMED_TRAVEL_MS
+    int "Pulse ramp and minimum completion estimate in milliseconds"
+    range 300 3000
+    default 1000
+
+endif
+endmenu

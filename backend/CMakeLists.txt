@@ -50,7 +50,7 @@ target_compile_options(elevsafe_signal_adapter PUBLIC $<$<CXX_COMPILER_ID:MSVC>:
 target_link_libraries(elevsafe_backend PRIVATE elevsafe_signal_adapter elevsafe_websocket)
 
 add_library(elevsafe_door_simulation src/door_simulation.cpp)
-target_include_directories(elevsafe_door_simulation PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(elevsafe_door_simulation PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ../firmware/common)
 target_link_libraries(elevsafe_backend PRIVATE elevsafe_door_simulation nlohmann_json::nlohmann_json)
 
 # C's existing UTF-8 test strings also need UTF-8 under MSVC.
@@ -65,11 +65,29 @@ target_link_libraries(elevsafe_tracking_adapter PUBLIC elevsafe_signal_adapter t
 target_compile_options(elevsafe_tracking_adapter PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 target_link_libraries(elevsafe_backend PRIVATE elevsafe_tracking_adapter)
 
+add_library(elevsafe_model
+    ../firmware/common/device_protocol.cpp
+    ../firmware/common/door_controller.cpp
+    ../firmware/virtual/virtual_transport.cpp
+    src/hardware_bridge.cpp
+    src/model_diagnostics.cpp
+    src/serial_transport.cpp)
+target_include_directories(elevsafe_model PUBLIC src ../firmware/common ../firmware/virtual)
+target_compile_features(elevsafe_model PUBLIC cxx_std_20)
+target_link_libraries(elevsafe_model PRIVATE Threads::Threads)
+target_link_libraries(elevsafe_backend PRIVATE elevsafe_model)
+add_executable(elevsafe_model_diagnose tools/model_diagnose.cpp)
+target_link_libraries(elevsafe_model_diagnose PRIVATE elevsafe_model)
+
 enable_testing()
 add_executable(danger_display_stabilizer_test tests/danger_display_stabilizer_test.cpp)
 target_link_libraries(danger_display_stabilizer_test PRIVATE elevsafe_tracking_adapter nlohmann_json::nlohmann_json)
 add_test(NAME danger_display_stabilizer_test COMMAND danger_display_stabilizer_test)
 
+add_executable(model_device_test tests/model_device_test.cpp)
+target_link_libraries(model_device_test PRIVATE elevsafe_model elevsafe_door_simulation)
+target_include_directories(model_device_test PRIVATE ../signal_processing/include)
+add_test(NAME model_device_test COMMAND model_device_test)
 add_executable(tracking_adapter_test tests/tracking_adapter_test.cpp)
 target_link_libraries(tracking_adapter_test PRIVATE elevsafe_tracking_adapter elevsafe_websocket elevsafe_door_simulation nlohmann_json::nlohmann_json)
 add_test(NAME tracking_adapter_test COMMAND tracking_adapter_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/signal_integration.cfg)
@@ -206,6 +224,14 @@ if(WIN32)
         -NoProfile -NonInteractive -Command
         "& ([scriptblock]::Create((Get-Content -LiteralPath '${CMAKE_CURRENT_SOURCE_DIR}/tests/tracking_radar_fixture.ps1' -Raw -Encoding UTF8))) -BackendExe '$<TARGET_FILE:elevsafe_backend>' -SignalConfig '${CMAKE_CURRENT_SOURCE_DIR}/tests/data/signal_integration.cfg' -EmulatorDoorSim -DoorArbitration")
     set_tests_properties(emulator_door_arbitration_test PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+    add_test(NAME model_c_safety_test COMMAND "$ENV{SystemRoot}/System32/WindowsPowerShell/v1.0/powershell.exe"
+        -NoProfile -NonInteractive -Command
+        "& ([scriptblock]::Create((Get-Content -LiteralPath '${CMAKE_CURRENT_SOURCE_DIR}/tests/tracking_radar_fixture.ps1' -Raw -Encoding UTF8))) -BackendExe '$<TARGET_FILE:elevsafe_backend>' -SignalConfig '${CMAKE_CURRENT_SOURCE_DIR}/tests/data/signal_integration.cfg' -EmulatorDoorSim -DoorArbitration -ModelVirtual")
+    set_tests_properties(model_c_safety_test PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+    add_test(NAME model_feedback_c_safety_test COMMAND "$ENV{SystemRoot}/System32/WindowsPowerShell/v1.0/powershell.exe"
+        -NoProfile -NonInteractive -Command
+        "& ([scriptblock]::Create((Get-Content -LiteralPath '${CMAKE_CURRENT_SOURCE_DIR}/tests/tracking_radar_fixture.ps1' -Raw -Encoding UTF8))) -BackendExe '$<TARGET_FILE:elevsafe_backend>' -SignalConfig '${CMAKE_CURRENT_SOURCE_DIR}/tests/data/signal_integration.cfg' -EmulatorDoorSim -DoorArbitration -ModelFeedback")
+    set_tests_properties(model_feedback_c_safety_test PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
     add_test(NAME emulator_auto_cycle_test COMMAND "$ENV{SystemRoot}/System32/WindowsPowerShell/v1.0/powershell.exe"
         -NoProfile -NonInteractive -Command
         "& ([scriptblock]::Create((Get-Content -LiteralPath '${CMAKE_CURRENT_SOURCE_DIR}/tests/tracking_radar_fixture.ps1' -Raw -Encoding UTF8))) -BackendExe '$<TARGET_FILE:elevsafe_backend>' -SignalConfig '${CMAKE_CURRENT_SOURCE_DIR}/tests/data/signal_integration.cfg' -EmulatorDoorSim -AutoCycle")
