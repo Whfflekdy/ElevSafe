@@ -25,19 +25,23 @@ React 기반 엘리베이터 관제 대시보드입니다. 백엔드에서 전�
 
 ### 대시보드
 
--  **상단 헤더**: 시스템 타이틀, 레이더 제원 배지(`Range: 12m(Person) / 7m×7m | FoV: 90°(±45°) | Rate: 50ms`), 실시간 프레임 경과 시간(`timestamp_us`), 레이더 데이터 정체 경고 표시
-- **좌측 패널 (`승객 상세 정보`)**: 평면도에서 선택한 승객의 ID, 이름(`label` 미전달 시 `Passenger #{id}` 자동 생성), 아이콘이 포함된 대형 상태 카드, `m` 단위 X/Y 좌표, 선택 해제 버튼 제공
-- **중앙 패널 (`2D 평면도`)**: 실측 치수와 승강장 압축 비율이 반영된 캐빈·출입구·사다리꼴 연결부·승강장 SVG 평면도, 문 개폐 애니메이션, 승객 위치 마커, 데이터 끊김 오버레이 표시
+- **상단 헤더**: 시스템 타이틀, 레이더 제원 배지(`Range: 12m(Person) / 7m×7m | FoV: 90°(±45°) | Rate: 50ms`), 실시간 프레임 경과 시간(`timestamp_us`), 레이더 데이터 정체 경고(`⚠️ 레이더 데이터 오래됨`) 표시
+- **좌측 패널 (`승객 상세 정보`)**: 평면도에서 선택한 승객의 ID, 이름(`label` 미전달 시 `Passenger #{id}` 자동 생성, `lost: true`일 경우 `(위치 예측 중)` 병기), 아이콘이 포함된 대형 상태 카드, `m` 단위 X/Y 좌표, 선택 해제 버튼 제공
+- **중앙 패널 (`2D 평면도`)**: 실측 치수와 승강장 압축 비율이 반영된 캐빈·출입구·사다리꼴 연결부·승강장 SVG 평면도, 실제 감지 인원 수(`감지 인원: N명`, `lost` 객체 제외), 문 개폐 애니메이션, 승객 위치 마커, 데이터 끊김 오버레이 표시
 - **우측 패널 (`능동 안전 제어` & `실시간 시스템 로그`)**: 현재 도어 상태(`OPEN`, `CLOSED`, `OPENING`, `CLOSING`, `UNKNOWN`), 수신된 `door_command`, 수동 제어 버튼(`강제 OPEN` / `강제 HOLD` / `강제 CLOSE`), 최대 50줄까지 유지되는 터미널 로그 표시
 
-### 승객 상태 및 위험 경보 표시
+### 승객 상태·추적 예측 및 위험 경보 표시
 
 - **정상 승객 (`safety_state: null`)**: 초록색 점(`.normal`)으로 표시되며, 이동 상태(`OUTSIDE`, `ENTERING`, `INSIDE`, `EXITING`)에 따라 상세 패널 라벨이 구분됩니다.
 - **위험 승객 (`safety_state: 'FALL'` 또는 `'IMMOBILE'`)**: 빨간색 펄스 애니메이션 점(`.danger`)으로 최상단(`z-index: 100`)에 표시됩니다.
+- **추적 손실·예측 승객 (`lost: true`)**:
+  - 레이더가 일시적으로 놓쳐 예측 중인 승객은 전달된 `display_alpha`(`0 ~ 1` 범위 보정) 투명도와 점선 테두리(`.is-lost`)로 표시됩니다.
+  - 상단 헤더의 **`감지 인원`** 집계(`activePassengerCount`)에서는 `!p.lost` 조건을 적용해 예측 중인 객체는 제외하고 실제 감지 인원만 카운트합니다.
+  - 해당 마커를 선택하면 좌측 상세 패널 이름 옆에 **`(위치 예측 중)`** 문구가 함께 표시됩니다.
 - **전체 경보(배경 전환 및 경고음)**:
-  - 현재 조건: `safety_state === 'IMMOBILE'`이면서 `state !== 'OUTSIDE'`인 승객이 1명 이상 존재할 때 활성화됩니다.
+  - 활성화 조건: `safety_state === 'IMMOBILE'`이면서 `state !== 'OUTSIDE'`인 승객이 1명 이상 존재할 때 활성화됩니다.
   - 활성화 시 대시보드 전체 배경이 붉은 경고 테마(`.danger-background`)로 전환되며 `/alert-sound.mp3` 경고음 재생을 시도합니다(브라우저 자동재생 정책에 따라 제한될 수 있음).
-  - `FALL` 상태는 개별 위험 마커로 강조되지만 v7 합의에 따라 전체 화면 경보 및 경고음은 발생시키지 않습니다.
+  - `FALL` 상태는 개별 위험 마커 및 상세 카드로 강조되지만 전체 화면 배경 전환 및 경고음은 발생시키지 않습니다.
 
 ### 통신 건전성 및 레이더 갱신 감시
 
@@ -128,7 +132,7 @@ const RADAR_WS_URL = process.env.REACT_APP_WS_URL
 
 ### 2) 로컬 UI 테스트 모드 (`USE_REAL_WEBSOCKET = false`)
 
-- 백엔드 서버 없이 샘플 JSON 데이터로 UI 동작과 도어 애니메이션을 테스트합니다.
+- 백엔드 서버 없이 샘플 JSON 데이터(정상, `IMMOBILE` 위험, `lost: true` 예측 승객 포함)로 UI 동작과 도어 애니메이션을 테스트합니다.
 - 수동 제어 버튼 클릭 시 실측 기반 애니메이션 시간(`OPEN`: `2.68초`, `CLOSE`: `2.35초`) 후 `OPEN` 또는 `CLOSED` 상태로 전환됩니다.
 
 ---
@@ -161,6 +165,16 @@ const RADAR_WS_URL = process.env.REACT_APP_WS_URL
       "state": "ENTERING",
       "safety_state": "FALL",
       "label": "Passenger #2"
+    },
+    {
+      "id": 5,
+      "x": 0.0,
+      "y": -3.0,
+      "state": "OUTSIDE",
+      "safety_state": null,
+      "label": "Passenger #5",
+      "lost": true,
+      "display_alpha": 0.5
     }
   ]
 }
@@ -186,6 +200,8 @@ const RADAR_WS_URL = process.env.REACT_APP_WS_URL
 | `state` | `String` | `"OUTSIDE"`, `"ENTERING"`, `"INSIDE"`, `"EXITING"` |
 | `safety_state` | `String \| null` | `null`, `"FALL"`, `"IMMOBILE"` (`OUTSIDE`일 때는 항상 `null`) |
 | `label` | `String` (선택) | UI 표시 이름. 생략 시 `Passenger #{id}`로 자동 표시 |
+| `lost` | `Boolean` (선택) | 일시 추적 손실 여부. 존재 시 반드시 `true`여야 하며 `display_alpha`와 함께 전달되어야 함 |
+| `display_alpha` | `Number` (선택) | `lost: true`일 때 마커 투명도 (`0 <= display_alpha <= 1` 범위의 유한한 숫자, `lost`와 쌍으로 존재해야 함) |
 
 ### 프론트엔드 → 백엔드 수동 제어 송신 JSON
 
