@@ -167,6 +167,37 @@ try
     draft["control_session_id"] = "link-2";
     draft["expires_at"] = "2026-11-24T04:00:03.000Z";
     expect(s.send(draft)->at("reason") == "INVALID_DEADLINE", "TTL configuration limit");
+    Scenario device;
+    auto grantDevice = [&](const char* id, milliseconds at) {
+        auto challenge = device.send(device.request(id), at);
+        expect(challenge && !device.send(Scenario::validity(*challenge, 500ms), at),
+               "device request validated");
+    };
+    using Result = elevsafe::DeviceDoorResult;
+    std::shared_ptr<const std::atomic_bool> permit;
+    auto submitDevice = [&](Result result, milliseconds at) {
+        return device.control.applyDevice([&](const auto&, const auto& authorization) {
+            if (permit) expect(permit == authorization, "pending authorization reused");
+            permit = authorization;
+            return result;
+        }, device.result, utc + at, mono + at);
+    };
+    grantDevice("device-applied", 0ms);
+    expect(submitDevice(Result::Pending, 25ms) && !device.result && permit->load() &&
+           device.control.hasPriority(), "device approval reserves priority without APPLIED");
+    expect(submitDevice(Result::Applied, 30ms) && device.result->at("status") == "APPLIED" &&
+           !permit->load(), "device result closes authorization");
+    permit.reset();
+    grantDevice("device-expired", 40ms);
+    expect(submitDevice(Result::Pending, 41ms) && permit->load(), "second device request pending");
+    expect(!submitDevice(Result::Applied, 540ms) && device.result->at("status") == "EXPIRED" &&
+           !permit->load(), "late device response cannot report success");
+    permit.reset();
+    grantDevice("device-disconnected", 60ms);
+    expect(submitDevice(Result::Pending, 61ms) && permit->load(), "device request pending before disconnect");
+    device.control.disconnect(client);
+    expect(!device.control.hasPriority() && !permit->load(), "disconnect revokes queued serial command");
+
     std::cout << "remote_door_control_test passed: 12 deterministic TTL cases, ownership and session fencing\n";
     return 0;
 }

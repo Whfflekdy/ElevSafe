@@ -84,7 +84,7 @@ function Start-Server([int]$port, [byte[]]$payload, [string]$ending, [string]$ta
     try {
         Wait-Text $out 'READY port=\d+' $child
         $serverPort = [int][regex]::Match((Read-Text $out), 'READY port=(\d+)').Groups[1].Value
-        Write-Host "SERVER tag=$tag PID=$($child.Id) port=$serverPort"
+        Write-Host "SERVER tag=$tag PID=$($child.Id) port=$serverPort ready_utc=$([DateTime]::UtcNow.ToString('o'))"
         return [pscustomobject]@{ Process=$child; Port=$serverPort; Gate=$gate; Stdout=$out; Stderr=$err }
     } catch {
         Write-Host (Read-Text $err)
@@ -93,9 +93,16 @@ function Start-Server([int]$port, [byte[]]$payload, [string]$ending, [string]$ta
         throw
     }
 }
+function Wait-ServerAccepted($server) {
+    Wait-Text $server.Stdout '(?m)^ACCEPTED elapsed_ms=\d+ peer_port=\d+' $server.Process
+    Write-Host "ACCEPT PID=$($server.Process.Id) port=$($server.Port) utc=$([DateTime]::UtcNow.ToString('o'))"
+}
 function Finish-Server($server) {
-    Assert-That ($server.Process.WaitForExit(3000)) 'Fixture server failed to exit'
+    $exited = $server.Process.WaitForExit(3000)
+    Write-Host "SERVER exit_wait PID=$($server.Process.Id) exited=$exited utc=$([DateTime]::UtcNow.ToString('o'))"
+    Write-Host (Read-Text $server.Stdout)
     Write-Host (Read-Text $server.Stderr)
+    Assert-That $exited 'Fixture server failed to exit after accept and gate release'
     Assert-That ($server.Process.ExitCode -eq 0) 'Fixture server failed (native socket error recorded above)'
 }
 
@@ -164,6 +171,7 @@ foreach ($mode in (@($Cases) * $Repeat)) {
                 $stage = 'fixture.listen-after-refusal'; $listener.Listen(8)
             }
             if ($server1) {
+                $stage = 'fixture.first-accept'; Wait-ServerAccepted $server1
                 $stage = 'fixture.first-connection'; Wait-Text $stderr 'Connected to 127.0.0.1:' $process
                 if ($mode -eq 'rst-websocket') {
                     $stage = 'websocket.connect'
@@ -181,6 +189,8 @@ foreach ($mode in (@($Cases) * $Repeat)) {
                 }
                 # A new process starts only after the old server has completely exited.
                 $stage = 'fixture.restart'; $server2 = Start-Server $port (Make-Packet 7) 'fin' ($tag + '-second')
+                # READY only confirms listen. The close deadline begins after this peer owns the connection.
+                $stage = 'fixture.second-accept'; Wait-ServerAccepted $server2
                 if ($ws) {
                     Send-Command $ws 'HOLD'; Send-Command $ws 'CLOSE'
                     Wait-Text $stderr 'command=CLOSE' $process
@@ -254,6 +264,9 @@ foreach ($mode in (@($Cases) * $Repeat)) {
         while ($native.InnerException) { $native = $native.InnerException }
         if ($native -is [Net.Sockets.SocketException]) { Write-Host "Native socket code=$($native.NativeErrorCode) stage=$stage" }
         foreach ($path in @($stdout,$stderr)) { Write-Host (Read-Text $path) }
+        foreach ($server in @($server1,$server2)) {
+            if ($server) { Write-Host (Read-Text $server.Stdout); Write-Host (Read-Text $server.Stderr) }
+        }
     } finally {
         if ($ws) { $ws.Abort(); $ws.Dispose() }
         if ($peer) { $peer.Close(0) }

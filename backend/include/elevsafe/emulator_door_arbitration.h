@@ -9,26 +9,47 @@
 namespace elevsafe
 {
     // Local to one Emulator TCP session. Evaluate only the C result for this frame.
-    class EmulatorDoorArbitration
+    template<class Target>
+    class DoorArbitration
     {
     public:
         using Door = DoorSimulation;
 
         // The optional arrival flag lives in the Radar owner loop, across TCP sessions.
-        explicit EmulatorDoorArbitration(Door& door, bool* arrivalPending = nullptr)
+        explicit DoorArbitration(Target& door, bool* arrivalPending = nullptr)
             : door_(door), arrivalPending_(arrivalPending) {}
 
         bool applyManual(Door::Command command, Door::Time now)
         {
+            manualTakeover();
+            return door_.apply(command, now);
+        }
+
+        void manualTakeover()
+        {
             if (arrivalPending_) *arrivalPending_ = false;
             normalCycle_ = false;
-            return door_.apply(command, now);
         }
 
         void advanceMotion(Door::Time now)
         {
             if (door_.advanceMotion(now) && normalCycle_ && door_.state() == Door::State::Open)
                 normalCloseAt_ = now + normalOpenHold;
+        }
+
+        void resetObservations() { last_.reset(); }
+
+        bool observeFrame(std::int64_t timestampUs, Door::Time receivedAt, Door::Time now)
+        {
+            return recordFrame(timestampUs, receivedAt, now);
+        }
+
+        bool closeObservationReady(Door::Time now) const
+        {
+            return last_ && now - last_->receivedAt <= maximumGap &&
+                continuousFrames_ >= minimumFreshFrames &&
+                last_->receivedAt - continuousSince_ >= minimumFreshSpan &&
+                last_->timestampUs - continuousSinceUs_ >= minimumFreshSpan.count();
         }
 
         DoorState trackingDoorState() const
@@ -39,7 +60,10 @@ namespace elevsafe
             case Door::State::Open: return DoorState::OPEN;
             case Door::State::Closing:
                 // Auto closing still admits a fresh threshold-occupancy HOLD.
-                return door_.mode() == Door::Mode::Auto ? DoorState::OPEN : DoorState::UNKNOWN;
+                if constexpr (requires { door_.autoClosing(); })
+                    return door_.autoClosing() ? DoorState::OPEN : DoorState::UNKNOWN;
+                else
+                    return door_.mode() == Door::Mode::Auto ? DoorState::OPEN : DoorState::UNKNOWN;
             case Door::State::Opening:
             case Door::State::Unknown: return DoorState::UNKNOWN;
             }
@@ -75,9 +99,7 @@ namespace elevsafe
             const bool normalClose = command == DoorCommand::NONE && normalCycle_ &&
                 normalCloseAt_ && now >= *normalCloseAt_ && evaluatedDoor == DoorState::OPEN;
             if ((command == DoorCommand::CLOSE || normalClose) && state == Door::State::Open &&
-                continuousFrames_ >= minimumFreshFrames &&
-                receivedAt - continuousSince_ >= minimumFreshSpan &&
-                timestampUs - continuousSinceUs_ >= minimumFreshSpan.count() &&
+                closeObservationReady(now) &&
                 door_.applyAuto(Door::Command::Close, now))
             {
                 normalCycle_ = false;
@@ -124,7 +146,7 @@ namespace elevsafe
             return true;
         }
 
-        Door& door_;
+        Target& door_;
         bool* arrivalPending_;
         bool normalCycle_ = false;
         std::optional<Door::Time> normalCloseAt_;
@@ -133,4 +155,5 @@ namespace elevsafe
         std::int64_t continuousSinceUs_ = 0;
         unsigned continuousFrames_ = 0;
     };
+    using EmulatorDoorArbitration = DoorArbitration<DoorSimulation>;
 }

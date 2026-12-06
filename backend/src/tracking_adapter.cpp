@@ -23,19 +23,20 @@ namespace elevsafe
             return DetZone::UNKNOWN;
         }
 
-        DoorState toTrackingDoorState(sp::DoorState state)
+    }
+
+    DoorState toTrackingDoorState(sp::DoorState state)
+    {
+        switch (state)
         {
-            switch (state)
-            {
-            case sp::DoorState::OPEN:
-            case sp::DoorState::OPENING:
-            case sp::DoorState::CLOSING:
-                return DoorState::OPEN;
-            case sp::DoorState::CLOSED: return DoorState::CLOSED;
-            case sp::DoorState::UNKNOWN: return DoorState::UNKNOWN;
-            }
-            return DoorState::UNKNOWN;
+        case sp::DoorState::OPEN:
+        case sp::DoorState::OPENING:
+        case sp::DoorState::CLOSING:
+            return DoorState::OPEN;
+        case sp::DoorState::CLOSED: return DoorState::CLOSED;
+        case sp::DoorState::UNKNOWN: return DoorState::UNKNOWN;
         }
+        return DoorState::UNKNOWN;
     }
 
     FrameDetections toTrackingDetections(const sp::PipelineResult& result)
