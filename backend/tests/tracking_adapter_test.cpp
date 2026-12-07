@@ -202,13 +202,30 @@ namespace
         expect(reappeared.size() == 1 && reappeared[0]["id"] == id && !reappeared[0].contains("lost"),
             "hidden track failed to return with its public id");
         frame(last + 800000, false);
-        reappeared = wire(frame(last + 900000, true));
+        const auto lastMatch = frame(last + 900000, true);
+        reappeared = wire(lastMatch);
         expect(reappeared.size() == 1 && reappeared[0]["id"] == id && !reappeared[0].contains("display_alpha"),
             "visible LOST failed to return with its public id");
-        frame(last + 1200000, false);
-        const auto expired = last + 900000 + 5000001;
+        frame(lastMatch.timestamp_us + 300000, false);
+
+        // C deletes only when age is strictly greater than max_age_s. Find the
+        // last whole microsecond still within the limit using C's conversion.
+        constexpr double secondsPerUs = 1e-6;
+        const double maxAgeS = TrackerConfig{}.max_age_s;
+        const auto nearestUs = std::llround(maxAgeS / secondsPerUs);
+        const auto lastRetainedUs = nearestUs * secondsPerUs > maxAgeS ? nearestUs - 1 : nearestUs;
+        for (const auto ageUs : {lastRetainedUs - 1, lastRetainedUs})
+        {
+            const auto retained = frame(lastMatch.timestamp_us + ageUs, false);
+            expect(retained.tracks.size() == 1 && retained.tracks[0].id == id &&
+                retained.tracks[0].state == TrackState::LOST, "LOST expired before or at Tracker max age");
+            expect(wire(retained).empty(), "retained LOST was visible after display grace");
+        }
+        const auto expired = lastMatch.timestamp_us + lastRetainedUs + 1;
         expect(frame(expired, false).tracks.empty(), "expired LOST survived Tracker deletion");
-        expect(wire(frame(expired + 50000, true)).empty(), "expired public id leaked to tentative replacement");
+        const auto replacement = frame(expired + 50000, true);
+        expect(replacement.tracks.empty() && wire(replacement).empty(),
+            "expired public id leaked to tentative replacement");
         engine.reset();
         expect(wire(frame(0, false)).empty(), "Radar reset retained prior passengers");
     }
