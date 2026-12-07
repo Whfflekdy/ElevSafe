@@ -196,6 +196,7 @@ function FloorPlan({ doorState, children }) {
 
 function App() {
   const [doorState, setDoorState] = useState('UNKNOWN');
+  const [measuredDoorState, setMeasuredDoorState] = useState(null);
   const [doorCommand, setDoorCommand] = useState(null);
   const [selectedDot, setSelectedDot] = useState(null); // 클릭한 승객 말풍선 띄우기용
   // 실제 연동에서는 빈 배열로 시작하고 서버 데이터로 채웁니다.
@@ -266,6 +267,12 @@ function App() {
       setDoorState(data.door_state);
     }
 
+    if (data.measured_door_state === undefined || data.measured_door_state === null) {
+      setMeasuredDoorState(null);
+    } else if (['UNKNOWN', 'OPEN', 'CLOSED', 'OPENING', 'CLOSING'].includes(data.measured_door_state)) {
+      setMeasuredDoorState(data.measured_door_state);
+    }
+
     if (Array.isArray(data.passengers)) {
       setPassengers(
         data.passengers.filter(p => p && (typeof p.id === 'number' || typeof p.id === 'string') && Number.isFinite(p.x) && Number.isFinite(p.y))
@@ -294,6 +301,13 @@ function App() {
 
       const isNonEmptyString = (val) => typeof val === 'string' && val.trim().length > 0;
 
+      const hasValidMeasuredDoorState =
+        !('measured_door_state' in data) ||
+        data.measured_door_state === undefined ||
+        data.measured_door_state === null ||
+        (isNonEmptyString(data.measured_door_state) &&
+          validDoorStates.includes(data.measured_door_state));
+
       const hasValidTimestamp =
         'timestamp' in data &&
         isNonEmptyString(data.timestamp) &&
@@ -311,7 +325,8 @@ function App() {
         Array.isArray(data.passengers) &&
         isNonEmptyString(data.door_state) &&
         validDoorStates.includes(data.door_state) &&
-        hasValidDoorCommand;
+        hasValidDoorCommand &&
+        hasValidMeasuredDoorState;
 
       if (!hasValidTopFields) {
         throw new Error('필수 최상위 Snapshot 필드가 누락되었거나 형식이 올바르지 않습니다.');
@@ -414,6 +429,7 @@ function App() {
         setIsRadarStale(false);
         isDataLostRef.current = false;
         setIsDataLost(false);
+        setMeasuredDoorState(null);
       };
       ws.onmessage = event => receiveMessage(event.data);
       
@@ -442,8 +458,9 @@ function App() {
       const sampleData = {
         timestamp: "2026-11-01T10:30:00Z",
         timestamp_us: 9382050,
-        door_state: 'UNKNOWN',
-        door_command: 'OPEN',
+        door_state: 'CLOSED',
+        measured_door_state: 'OPEN',
+        door_command: 'CLOSE',
         passengers: [
           {
             id: 1,
@@ -751,11 +768,29 @@ function App() {
             <h2>능동 안전 제어 (Door Control)</h2>
             <div className="status-box">
               <h3>현재 도어 상태</h3>
-              <div className={`status-indicator ${doorState === 'OPEN' || doorState === 'OPENING' ? 'normal-open' : 'normal-close'}`}>
-                {doorState === 'OPEN' && '🟢 DOOR OPEN (열림)'}
-                {doorState === 'CLOSED' && '🔵 DOOR CLOSED (닫힘)'}
-                {doorState === 'OPENING' && '⏳ DOOR OPENING (열리는 중)'}
-                {doorState === 'CLOSING' && '⏳ DOOR CLOSING (닫히는 중)'}
+              <div
+                className={`status-indicator ${
+                  doorState === 'OPEN' || doorState === 'OPENING' ? 'normal-open' : 'normal-close'
+                } ${measuredDoorState ? 'status-indicator--two-line' : ''}`}
+              >
+                {measuredDoorState ? (
+                  <>
+                    <div className="door-status-measured">
+                      레이더 측정 문: {measuredDoorState}
+                    </div>
+                    <div className="door-status-model">
+                      문 모형(제어 결과): {doorState}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    {doorState === 'OPEN' && '🟢 DOOR OPEN (열림)'}
+                    {doorState === 'CLOSED' && '🔵 DOOR CLOSED (닫힘)'}
+                    {doorState === 'OPENING' && '⏳ DOOR OPENING (열리는 중)'}
+                    {doorState === 'CLOSING' && '⏳ DOOR CLOSING (닫히는 중)'}
+                    {doorState === 'UNKNOWN' && '❓ DOOR UNKNOWN (확인 중)'}
+                  </>
+                )}
               </div>
 
               <div className="command-display">
