@@ -28,10 +28,10 @@ struct Pending
 HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, bool feedback)
     : HardwareBridge(std::move(transport), feedback ? FeedbackMode::Virtual : FeedbackMode::Legacy)
 {}
-HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, FeedbackMode mode, bool initialSync, bool virtualReplay)
+HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, FeedbackMode mode, bool initialSync, bool virtualReplay, bool measuredFollow)
     : transport_(std::move(transport)), mode_(mode), feedbackEnabled_(mode != FeedbackMode::Legacy),
       virtualReplay_(virtualReplay && mode == FeedbackMode::ExhibitVirtual),
-    initialSync_(initialSync && exhibitFeedback()), thread_(&HardwareBridge::run, this)
+    measuredFollow_(measuredFollow && virtualReplay_), initialSync_(initialSync && exhibitFeedback()), thread_(&HardwareBridge::run, this)
 {
 }
 HardwareBridge::~HardwareBridge()
@@ -84,10 +84,12 @@ std::optional<HardwareBridge::Ticket> HardwareBridge::submitFeedback(
     const bool safety = replace && source == Source::Auto && cmd == Command::Hold;
     const bool syncReplacement = replace && initialSync_ &&
         (initialSyncSource(source) || source == Source::Remote || source == Source::Local);
-    if (!feedbackEnabled_ || !ready_ || stopping_ || reset_ || !authorization.valid() ||
+    const bool measured = authorization.measuredFollow && measuredFollow_ && authorization.current &&
+        source == Source::Auto && !replace && (cmd == Command::Open || cmd == Command::Close);
+    if ((authorization.measuredFollow && !measured) || !feedbackEnabled_ || !ready_ || stopping_ || reset_ || !authorization.valid() ||
         (timedFeedback() && source == Source::Remote && !authorization.current) ||
         (mode_ == FeedbackMode::TimedSerial && source == Source::Auto) ||
-        (exhibitFeedback() && source == Source::Auto && cmd == Command::Open) ||
+        (exhibitFeedback() && source == Source::Auto && cmd == Command::Open && !measured) ||
         (initialSyncSource(source) && (!initialSync_ || (cmd != Command::Open && cmd != Command::Close))) ||
         (!safety && queue_.size() >= 16) ||
         (replace && (safetyHold_ || (!safety && !syncReplacement))))

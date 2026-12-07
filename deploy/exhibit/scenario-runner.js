@@ -127,7 +127,8 @@ async function requestWithRetry(route, method, send, log = console.warn) {
   }
 }
 
-async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
+async function main(root, { virtual = false, virtualReplay = virtual, measuredDoorFollow = false } = {}) {
+  if (measuredDoorFollow && (!virtual || !virtualReplay)) throw Error("Measured door follow requires managed Virtual Door.");
   const hasMap = await fs.lstat(path.join(root, 'scenario-map.json')).then(() => true, error => {
     if (error.code === 'ENOENT') return false;
     throw error;
@@ -171,6 +172,19 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
     env: { ...process.env, ELEVSAFE_EXHIBIT_TOKEN: token, ELEVSAFE_EXHIBIT_RECORDINGS: recordings }
   });
   let stopping = false, backend, epoch, scenario, approved = false, completed = false;
+  async function clearFollowLease() {
+    if (backend?.followLease) await fs.rm(backend.followLease, { force: true });
+  }
+  async function writeFollowLease(issued) {
+    if (!backend.followLease) return;
+    const pending = backend.followLease + '.new';
+    try {
+      await fs.writeFile(pending, epoch + ' ' + issued + ' ' + (issued + 1500) + '\n');
+      await fs.rename(pending, backend.followLease);
+    } finally {
+      await fs.rm(pending, { force: true });
+    }
+  }
   const interrupt = () => { stopping = true; };
   process.on('SIGINT', interrupt);
   try {
@@ -188,6 +202,7 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
       if (backend?.done) throw Error('Backend exited. Playback approval has been withdrawn.');
       const state = await readSelection();
       if (epoch !== state.epoch) {
+        await clearFollowLease();
         epoch = state.epoch;
         approved = false;
         completed = false;
@@ -215,12 +230,16 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
             '--exhibit-initial-sync', '--lost-display', '--danger-display-stabilization'];
           if (virtual) args.push('--model-exhibit-virtual');
           else args.push('--model-exhibit-serial', com);
+          const followLease = measuredDoorFollow ? stopFile + '.follow' : null;
+          if (followLease) args.push('--exhibit-measured-door-follow');
           if (remoteControl) args.push('--ws-remote-control');
           backend = monitor(backendExe, args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
             env: { ...process.env, ELEVSAFE_EXHIBIT_STOP_FILE: stopFile,
+              ...(followLease ? { ELEVSAFE_EXHIBIT_FOLLOW_LEASE: followLease } : {}),
               ...(virtual && virtualReplay ? { ELEVSAFE_EXHIBIT_VIRTUAL_REPLAY: '1' } : {}),
               CONTROL_LOCAL_TOKEN: remoteControl ? settings.controlLocalToken : '' } });
           backend.profile = scenario.profile;
+          backend.followLease = followLease && path.join(root, followLease);
           backend.stopFile = path.join(root, stopFile);
           console.log('Backend PID ' + backend.child.pid + (virtual ? '. Virtual door readying.'
             : '. Declare physical CLOSED with both buttons when the door is closed.'));
@@ -228,13 +247,16 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
         if (approved) {
           if (state.phase === "completed" && !completed) {
             completed = true;
+            await clearFollowLease();
             console.log("Playback completed for " + scenario.id + ".");
           }
           if (!backend.ready) throw Error('Hardware readiness was lost during playback.');
+          const issued = Date.now();
           if (!(await request('renew/' + epoch, 'POST')).ok) {
+            await clearFollowLease();
             // An intervening GUI selection invalidates the old epoch server-side.
             if ((await readSelection()).epoch === epoch) throw Error('Emulator approval renewal failed.');
-          }
+          } else if (!completed && !stopping) await writeFollowLease(issued);
         } else if (!stopping && action === 'approve') {
           if (folder) {
             try { await folder.resolve(state.selected); }
@@ -242,7 +264,9 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
           }
           if (stopping) break;
           const marker = backend.lines;
+          const issued = Date.now();
           if ((await request('approve/' + epoch, 'POST')).ok) {
+            if (!stopping) await writeFollowLease(issued);
             approved = backend.used = true;
             backend.approvedAt = marker;
             console.log('Playback approved for ' + scenario.id + ' on Backend PID ' + backend.child.pid + '.');
@@ -253,6 +277,7 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
     }
   } finally {
     // Revoke the only playback lease and close Radar before stopping the Backend.
+    await clearFollowLease().catch(error => console.warn(error.message));
     await request('shutdown', 'POST').catch(() => {});
     try { if (backend) await stopBackend(backend); }
     finally { process.removeListener('SIGINT', interrupt); }
@@ -267,6 +292,6 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
 }
 
 if (require.main === module) {
-  main(__dirname, { virtual: process.argv.includes("--virtual") }).catch(error => { console.error('[exhibit] ' + error.message); process.exitCode = 1; });
+  main(__dirname, { virtual: process.argv.includes("--virtual"), measuredDoorFollow: process.argv.includes("--measured-door-follow") }).catch(error => { console.error('[exhibit] ' + error.message); process.exitCode = 1; });
 }
 module.exports = { requestWithRetry, main, monitor, stopBackend, portReleased, preparation };

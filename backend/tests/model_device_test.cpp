@@ -2,6 +2,7 @@
 #include "feedback_door.h"
 #include "exhibit_door_cycle.h"
 #include "exhibit_initial_sync.h"
+#include "exhibit_measured_follow.h"
 #include "model_diagnostics.h"
 #include "virtual_transport.h"
 #include "../../firmware/boards/esp32_devkitc/main/board_logic.h"
@@ -1700,6 +1701,86 @@ void bridge()
     check(full, "bounded queue");
 }
 } // namespace
+void measuredFollowVirtual()
+{
+    using Follow = ExhibitMeasuredFollow;
+    using Door = Follow::Door;
+    using Mode = HardwareBridge::FeedbackMode;
+    using namespace std::chrono;
+    auto link = [] { return std::make_unique<VirtualTransport>(Settings{
+        .integratedDemo = true, .estimatedTravel = 300, .exhibitDemo = true,
+        .estimatedCloseTravel = 300}, true); };
+    HardwareBridge baseline(link(), Mode::ExhibitVirtual, false, true);
+    HardwareBridge bridge(link(), Mode::ExhibitVirtual, false, true, true);
+    check(baseline.waitReady(seconds(2)) && bridge.waitReady(seconds(2)), "virtual device readiness");
+    auto current = std::make_shared<std::atomic_bool>(true);
+    HardwareBridge::Authorization explicitFollow{current, Door::Clock::now() + seconds(2), true};
+    check(!baseline.submitFeedback(Command::Open, Source::Auto, {}, explicitFollow),
+          "baseline blocks experimental authorization");
+    check(!bridge.submitFeedback(Command::Open, Source::Auto, {}), "experimental bridge still blocks ordinary AUTO OPEN");
+    FeedbackDoor door(bridge);
+    const auto path = std::filesystem::temp_directory_path() /
+        ("elevsafe-follow-" + std::to_string(Door::Clock::now().time_since_epoch().count()));
+    struct Remove { std::filesystem::path path; ~Remove() { std::error_code e; std::filesystem::remove(path, e); } } remove{path};
+    std::uint64_t epoch = 0;
+    Follow follow;
+    auto read = [&](Follow& receiver, bool replay = true) {
+        const auto now = Door::Clock::now();
+        return receiver.authorization(path, replay, epoch, now, now);
+    };
+    check(!read(follow), "missing lease blocks follow");
+    const auto renew = [&] {
+        const auto issued = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        std::ofstream(path) << "32 " << issued << ' ' << issued + 1500 << '\n';
+    };
+    renew();
+    check(!read(follow, false), "unapproved Radar session cannot claim epoch");
+    auto permission = read(follow);
+    check(permission && permission->valid(), "approved Radar session claims epoch");
+    Follow subsequent;
+    check(!read(subsequent), "previous epoch cannot authorize another connection");
+    follow.observe(Follow::RadarState::OPENING);
+    check(!follow.target(Door::State::Closed), "direction is display only");
+    for (int i = 0; i < 2; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(!follow.target(Door::State::Closed), "wait for consecutive observed endpoint");
+    follow.observe(Follow::RadarState::OPEN);
+    check(follow.target(Door::State::Closed) == Door::Command::Open &&
+          !follow.target(Door::State::Closing), "OPEN target but no automatic reversal");
+    const auto reach = [&](Door::Command command, Door::State target) {
+        door.poll(Door::Clock::now());
+        renew();
+        auto authorization = read(follow);
+        check(authorization && door.applyMeasuredFollow(command, *authorization), "measured command queued");
+        const auto ticket = *door.ticket();
+        check(eventually([&] { door.poll(Door::Clock::now()); return door.estimated(ticket); }),
+              "VirtualTransport returned TARGET_ESTIMATED");
+        check(door.state() == target, "virtual controller reached target");
+    };
+    reach(Door::Command::Open, Door::State::Open);
+    reach(Door::Command::Close, Door::State::Closed);
+    reach(Door::Command::Open, Door::State::Open);
+    follow.observe(Follow::RadarState::UNKNOWN);
+    check(!follow.target(Door::State::Closed), "UNKNOWN discards candidate");
+    follow.revoke();
+    check(!permission->valid(), "revocation invalidates queued authority");
+
+    ExhibitDoorCycle cycle;
+    const auto now = Door::Clock::now();
+    cycle.remoteApplied(Door::Command::Hold);
+    check(cycle.blocksMeasuredFollow(), "remote HOLD survives owner release");
+    cycle.remoteApplied(Door::Command::Open);
+    check(!cycle.closeDue(now, true, true, false) &&
+          !cycle.closeDue(now + Door::openHoldDuration + seconds(1), true, true, false),
+          "measured mode disables normal dwell");
+    cycle.observeSafety(true, false);
+    cycle.observeSafety(false, false);
+    check(cycle.safetyHold() && cycle.blocksMeasuredFollow() &&
+          !cycle.closeDue(now, true, true, false), "C NONE cannot clear safety HOLD");
+    cycle.observeSafety(false, true);
+    check(cycle.closeDue(now, true, true, false) && cycle.blocksMeasuredFollow(),
+          "C CLOSE stays active with measured policy enabled");
+}
+
 int main()
 {
     try
@@ -1717,6 +1798,7 @@ int main()
         exhibitSyncProtocol();
         exhibitPhysicalTakeover();
         exhibitReplayDeclaration();
+        measuredFollowVirtual();
         exhibitDwell();
         integratedBridge();
         timedBenchDiagnostic();

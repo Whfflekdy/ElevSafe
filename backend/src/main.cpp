@@ -3,6 +3,7 @@
 #include "feedback_door.h"
 #include "exhibit_door_cycle.h"
 #include "exhibit_initial_sync.h"
+#include "exhibit_measured_follow.h"
 #include "virtual_transport.h"
 #include "elevsafe/backend_pipeline.h"
 #include "elevsafe/door_simulation.h"
@@ -81,6 +82,7 @@ namespace
                      "       [--radar-reconnect [--radar-reconnect-eof] [--radar-idle-timeout-ms N]] (numeric radar IP only)\n"
                      "       [--emulator-door-sim] (Radar TCP, numeric IP, --signal-config --websocket, loopback WS)\n"
                      "       [--model-feedback-virtual | --model-virtual | --model-serial COMn] (requires --emulator-door-sim; device diagnostics only)\n"
+                     "       [--exhibit-measured-door-follow] (managed Exhibit Virtual only)\n"
                      "       [--exhibit-initial-sync] (explicit new Radar Emulator replay, requires Exhibit)\n"
                      "       [--emulator-auto-cycle] (requires --emulator-door-sim; one virtual arrival per process)\n"
                      "       [--websocket] [--ws-bind IP] [--ws-port PORT]\n"
@@ -312,7 +314,7 @@ int main(int argc, char** argv)
     bool emulatorDoorSim = false;
     bool modelVirtual = false, modelFeedback = false, timedFeedback = false, exhibitDemo = false;
     std::optional<std::string> modelPort;
-    bool emulatorAutoCycle = false, exhibitInitialSync = false;
+    bool emulatorAutoCycle = false, exhibitInitialSync = false, measuredFollowEnabled = false;
     std::optional<std::size_t> benchmarkFrameLimit;
     bool abProfileEnabled = false, profileLimitSpecified = false, profileWarmupSpecified = false;
     std::size_t profileLimit = 10000, profileWarmup = 5;
@@ -361,6 +363,13 @@ int main(int argc, char** argv)
         {
             if (periodicSnapshot) { std::cerr << "Duplicate --ws-periodic-snapshot\n"; return 2; }
             periodicSnapshot = true;
+            ++argument;
+            continue;
+        }
+        if (option == "--exhibit-measured-door-follow")
+        {
+            if (measuredFollowEnabled) { std::cerr << "Duplicate --exhibit-measured-door-follow\n"; return 2; }
+            measuredFollowEnabled = true;
             ++argument;
             continue;
         }
@@ -607,6 +616,15 @@ int main(int argc, char** argv)
         std::cerr << "--exhibit-initial-sync requires --emulator-door-sim, a loopback Radar source, an Exhibit device and no auto-cycle\n";
         return 2;
     }
+    const char* followLease = std::getenv("ELEVSAFE_EXHIBIT_FOLLOW_LEASE");
+    const char* launcherStop = std::getenv("ELEVSAFE_EXHIBIT_STOP_FILE");
+    if (measuredFollowEnabled && (!exhibitDemo || modelPort || !exhibitInitialSync || !reconnectEnabled ||
+        !launcherStop || !*launcherStop || !followLease || !*followLease ||
+        !std::getenv("ELEVSAFE_EXHIBIT_VIRTUAL_REPLAY")))
+    {
+        std::cerr << "--exhibit-measured-door-follow requires the managed Exhibit Virtual launcher\n";
+        return 2;
+    }
     if (timedFeedback && modelPort && emulatorAutoCycle)
     { std::cerr << "Automatic cycles are disabled for timed Serial feedback pending device-state policy.\n"; return 2; }
     if (modelFeedback && !timedFeedback && remoteControl)
@@ -780,7 +798,7 @@ int main(int argc, char** argv)
                         .syncOpenTravel = exhibitInitialSync ? elevsafe::door_timing::initialSyncOpenMs : 0,
                         .syncCloseTravel = exhibitInitialSync ? elevsafe::door_timing::initialSyncCloseMs : 0}, true),
                     exhibitDemo ? Mode::ExhibitVirtual : Mode::TimedVirtual, exhibitInitialSync,
-                    exhibitInitialSync && std::getenv("ELEVSAFE_EXHIBIT_VIRTUAL_REPLAY") != nullptr);
+                    exhibitInitialSync && std::getenv("ELEVSAFE_EXHIBIT_VIRTUAL_REPLAY") != nullptr, measuredFollowEnabled);
         }
         else if (modelVirtual || modelFeedback)
         {
@@ -805,6 +823,7 @@ int main(int argc, char** argv)
         std::jthread exhibitStopWatcher;
         const char* stopFile = std::getenv("ELEVSAFE_EXHIBIT_STOP_FILE");
         const bool managedExhibit = stopFile && *stopFile && exhibitInitialSync && reconnectEnabled;
+        std::uint64_t lastFollowEpoch = 0;
         if (managedExhibit)
         {
             exhibitStopWatcher = std::jthread([path = std::filesystem::path(stopFile), bridge = device.get()](std::stop_token stop) {
@@ -885,6 +904,11 @@ int main(int argc, char** argv)
             std::shared_ptr<const std::atomic_bool> deviceAuthorization;
             std::optional<model::HardwareBridge::Ticket> remoteTicket;
             model::ExhibitDoorCycle exhibitCycle;
+            model::ExhibitMeasuredFollow measuredFollow;
+            bool followReplay = session == 1;
+            bool followManual = false;
+            const auto followDeviceEpoch = feedbackDoor ? feedbackDoor->deviceEpoch() : 0;
+            std::string_view followBlocked;
             const bool viewEstimator = exhibitInitialSync && sessionConfig &&
                 !elevsafe::sp::DoorStateConfig::fromConfig(*sessionConfig).motion_enabled;
             model::ExhibitInitialSync initialSync(exhibitInitialSync && session == 1, viewEstimator, managedExhibit);
@@ -956,6 +980,7 @@ int main(int argc, char** argv)
                                     return Result::Rejected;
                                 if (!feedbackDoor->applyRemote(command, {authorization, request.expiresAt}))
                                     return Result::Rejected;
+                                followManual = true;
                                 cancelInitialSync();
                                 doorArbitration.manualTakeover();
                                 remoteTicket = feedbackDoor->ticket();
@@ -983,6 +1008,7 @@ int main(int argc, char** argv)
                             consumed |= queued;
                             if (queued)
                             {
+                                followManual = true;
                                 cancelInitialSync();
                                 exhibitCycle.physicalApplied(*request);
                             }
@@ -1006,6 +1032,7 @@ int main(int argc, char** argv)
                         consumed |= accepted;
                         if (exhibitDemo && accepted)
                         {
+                            followManual = true;
                             cancelInitialSync();
                             exhibitCycle.backendApplied(command);
                         }
@@ -1033,9 +1060,42 @@ int main(int argc, char** argv)
                     }
                     if (exhibitDemo && !initialSync.pending() && !consumed &&
                         exhibitCycle.closeDue(now, fresh && virtualDoor.state() == Door::State::Open,
-                            doorArbitration.closeObservationReady(now)) &&
+                            doorArbitration.closeObservationReady(now), !measuredFollowEnabled) &&
                         feedbackDoor->applyExhibitAuto(Door::Command::Close))
+                    {
                         exhibitCycle.applied(Door::Command::Close);
+                        consumed |= measuredFollowEnabled;
+                    }
+                    if (measuredFollowEnabled)
+                    {
+                        using Phase = model::ExhibitInitialSync::Phase;
+                        const auto approval = measuredFollow.authorization(followLease,
+                            followReplay && feedbackDoor->deviceEpoch() == followDeviceEpoch,
+                            lastFollowEpoch, now, *lastRadarObservationAt);
+                        std::string_view blocked;
+                        if (exhibitCycle.safetyHold()) blocked = "safety HOLD";
+                        else if (!approval || !approval->valid()) blocked = "replay lease or freshness";
+                        else if (consumed || !localAllowed || exhibitCycle.blocksMeasuredFollow() ||
+                            feedbackDoor->busyForMeasuredFollow()) blocked = "control or motion active";
+                        else if (initialSync.phase() != Phase::Complete &&
+                            !(followManual && initialSync.phase() == Phase::Cancelled)) blocked = "initial synchronization";
+                        else if (!doorArbitration.closeObservationReady(now) ||
+                            feedbackDoor->state() == Door::State::Unknown) blocked = "observation or device not ready";
+                        if (blocked != followBlocked)
+                        {
+                            std::osyncstream(std::cerr) << "[measured-follow] "
+                                << (blocked.empty() ? "ready" : blocked) << " session=" << session << '\n';
+                            followBlocked = blocked;
+                        }
+                        if (!blocked.empty()) measuredFollow.pause();
+                        else if (const auto goal = measuredFollow.target(feedbackDoor->state());
+                            goal && feedbackDoor->applyMeasuredFollow(*goal, *approval))
+                        {
+                            std::osyncstream(std::cerr) << "[measured-follow] submitted command=" << Door::name(*goal)
+                                << " ticket=" << *feedbackDoor->ticket() << '\n';
+                            measuredFollow.pause();
+                        }
+                    }
                     return consumed || websocket->remoteDoorHasPriority();
                 }
                 const bool manualConsumed = serviceManualDoor(*websocket, virtualDoor,
@@ -1089,7 +1149,7 @@ int main(int argc, char** argv)
             std::optional<elevsafe::sp::DoorState> lastDoorState;
             client.setFrameCallback([&pipeline, &client, &signal, &abProfile, benchmarkMode, quietFrames,
                 &summaryPrinted, &lastRadarObservationAt, reconnectEnabled, &firstTimestamp, &lastDoorState, &tracking, &websocket, &snapshotsPublished, &periodic,
-                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &measuredDoorState, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor, exhibitInitialSync, viewEstimator, &device, &retryBudget, session, &lastCRequest, &lastCInput, managedExhibit, &reconnectDoorState](const elevsafe::RadarFrame& frame)
+                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &measuredDoorState, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor, exhibitInitialSync, viewEstimator, &device, &retryBudget, session, &lastCRequest, &lastCInput, managedExhibit, &reconnectDoorState, &followReplay, &measuredFollow, measuredFollowEnabled](const elevsafe::RadarFrame& frame)
             {
                 if (!benchmarkMode && !firstTimestamp)
                 {
@@ -1100,6 +1160,7 @@ int main(int argc, char** argv)
                         signal->seedDoorState(*reconnectDoorState);
                     if (declaredReplay)
                     {
+                        followReplay = true;
                         initialSync = model::ExhibitInitialSync(true, viewEstimator, managedExhibit);
                         // A locally confirmed replay is a new recovery epoch. Plain reconnects never reset it.
                         retryBudget = {};
@@ -1115,7 +1176,7 @@ int main(int argc, char** argv)
                 pipeline.onFrame(frame);
                 pipeline.drain([&signal, &profiled, quietFrames, reconnectEnabled, &lastDoorState, &tracking, &websocket, &snapshotsPublished, &periodic,
                 emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &measuredDoorState, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor,
-                receivedAt, session, &lastCRequest, &lastRadarObservationAt, &lastCInput](const elevsafe::RadarFrame& pendingFrame)
+                receivedAt, session, &lastCRequest, &lastRadarObservationAt, &lastCInput, &measuredFollow, measuredFollowEnabled](const elevsafe::RadarFrame& pendingFrame)
                 {
                     if (signal)
                     {
@@ -1162,6 +1223,7 @@ int main(int argc, char** argv)
                                 if (exhibitDemo)
                                 {
                                     initialSync.observe(result.estimated_door_state);
+                                    if (measuredFollowEnabled) measuredFollow.observe(result.estimated_door_state);
                                     exhibitCycle.observeSafety(request == DoorCommand::HOLD,
                                         request == DoorCommand::CLOSE && doorArbitration.closeObservationReady(decisionAt));
                                     radarTimestamp = result.timestamp_us;
@@ -1280,6 +1342,7 @@ int main(int argc, char** argv)
             bool feedbackEnded = false;
             const auto finishFeedback = [&](bool allowReplay)
             {
+                measuredFollow.revoke();
                 if (feedbackEnded || !feedbackDoor || (timedFeedback && !radarTimestamp)) return;
                 feedbackEnded = true;
                 const bool prepareReplay = allowReplay && exhibitInitialSync && reconnectEnabled &&
