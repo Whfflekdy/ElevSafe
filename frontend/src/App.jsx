@@ -420,6 +420,11 @@ function App() {
       ws.onopen = () => {
         log('[WebSocket] 서버 연결 완료 (10Hz 데이터 수신 준비)');
         reconnectDelay.current = 1000; // 성공 시 딜레이 초기화 추가
+        if (animationFrameId.current) {
+          cancelAnimationFrame(animationFrameId.current);
+          animationFrameId.current = null;
+        }
+        latestDataRef.current = null;
         lastReceivedAtRef.current = null;
         monitorStartRef.current = Date.now();
         lastTimestampUsRef.current = null;
@@ -435,6 +440,7 @@ function App() {
         setTimestampUs(null);
         setSelectedDot(null);
       };
+
       ws.onmessage = event => receiveMessage(event.data);
       
       ws.onerror = () => {
