@@ -1,3 +1,4 @@
+#include <cassert>
 #include "state_machine.hpp"
 #include <cstdio>
 using namespace elevsafe;
@@ -11,6 +12,19 @@ static Output step(StateMachine& sm, double t, DoorState d, std::vector<PersonOb
   FrameInput in; in.t = t; in.door = d; in.persons = std::move(v); return sm.update(in);
 }
 
+
+void testThresholdLowPhaseRetention() {
+  elevsafe::StateMachine sm;
+  sm.update({0.0, elevsafe::DoorState::OPEN, {{1, elevsafe::Zone::DOOR, 0.0f, -0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
+  sm.update({0.5, elevsafe::DoorState::OPEN, {{1, elevsafe::Zone::DOOR, 0.0f,  0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
+  auto r1 = sm.update({1.0, elevsafe::DoorState::OPEN, {{1, elevsafe::Zone::CABIN, 0.0f, 0.6f, 1.70f, 0.0f, 0.9f, 40, 0.1f, true}}});
+  assert(!r1.tracks.empty() && r1.tracks[0].phase == elevsafe::Phase::INSIDE);
+  sm.reset();
+  sm.update({0.0, elevsafe::DoorState::OPEN, {{2, elevsafe::Zone::DOOR, 0.0f, -0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
+  sm.update({0.5, elevsafe::DoorState::OPEN, {{2, elevsafe::Zone::DOOR, 0.0f,  0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
+  auto r2 = sm.update({1.0, elevsafe::DoorState::OPEN, {{2, elevsafe::Zone::CABIN, 0.0f, 0.6f, 0.55f, 0.0f, 0.3f, 35, 0.0f, true}}});
+  assert(!r2.tracks.empty() && r2.tracks[0].phase == elevsafe::Phase::ENTERING && r2.door_command == elevsafe::DoorCommand::HOLD);
+}
 int main() {
   const double dt = 0.1;
   { // 1) 출입: DOOR 통과 중 HOLD → CABIN 진입 후 close_wait 뒤 CLOSE
