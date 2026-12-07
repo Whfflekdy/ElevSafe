@@ -19,6 +19,7 @@ class VirtualTransport final : public Transport
     void write(std::string_view, Millis) override;
     std::size_t read(std::span<char>, Millis) override;
     void close() noexcept override;
+    void redeclareVirtualClosed() override { declareDemoClosed_ = true; }
     int positionPermille() const override
     {
         return settings_.estimatedTravel ? -1 : position_;

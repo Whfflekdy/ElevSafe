@@ -1,0 +1,240 @@
+'use strict';
+
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { spawn, execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const net = require('node:net');
+const crypto = require('node:crypto');
+const { createInterface } = require('node:readline');
+const { setTimeout: delay } = require('node:timers/promises');
+const { asset, scenarios } = require('./scenarios');
+
+const runFile = promisify(execFile);
+
+function monitor(exe, args, options) {
+  const child = spawn(exe, args, { detached: true, windowsHide: true, ...options });
+  const state = { child, done: false, ready: false, closed: false, inhibit: 0, replay: 0, lines: 0 };
+  child.once('error', () => { state.done = true; });
+  child.once('exit', () => { state.done = true; });
+  for (const stream of [child.stdout, child.stderr].filter(Boolean)) {
+    createInterface({ input: stream }).on('line', line => {
+      console.log(line);
+      state.lines++;
+      if (line === '[exhibit-launcher] motion_ready=1') state.ready = true;
+      if (line === '[exhibit-launcher] motion_ready=0') state.ready = false;
+      if (line.startsWith('[model] STATUS ')) {
+        state.closed = /\bstate=CLOSED active=0\b/.test(line) && /\bstop=0 fault=0\b/.test(line);
+      }
+      if (line.startsWith('[model] disconnected')) state.ready = state.closed = false;
+      if (/^Connected to 127\.0\.0\.1:29172\b/.test(line)) state.radarConnected = true;
+      if (/^\[radar\] session=\d+ end /.test(line)) state.radarConnected = false;
+      if (line === '[exhibit-launcher] shutdown requested') state.shutdown = state.lines;
+      if (line.startsWith('[model] INHIBIT confirmed id=')) state.inhibit = state.lines;
+      if (line === '[initial-sync] ready for next replay') state.replay = state.lines;
+    });
+  }
+  return state;
+}
+
+async function portReleased(port) {
+  const probe = () => new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    socket.once('connect', () => {
+      socket.destroy();
+      reject(Error('Backend WebSocket port is still occupied.'));
+    });
+    socket.once('error', error => {
+      if (error.code === 'ECONNREFUSED') resolve();
+      else reject(Error('Cannot confirm WebSocket port access: ' + error.code, { cause: error }));
+    });
+    socket.setTimeout(1500, () => {
+      socket.destroy();
+      reject(Error('Timed out checking the Backend WebSocket port.'));
+    });
+  });
+  try {
+    await probe();
+  } catch (error) {
+    if (error.cause?.code !== 'EFAULT' || error.cause.syscall !== 'connect') throw error;
+    await delay(100);
+    await probe();
+  }
+}
+
+async function serialReleased(com) {
+  try {
+    await runFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      "$ErrorActionPreference='Stop'; $p=[IO.Ports.SerialPort]::new('" + com +
+      "'); try { $p.DtrEnable=$false; $p.RtsEnable=$false; $p.Open() } finally { $p.Dispose() }"],
+    { windowsHide: true, timeout: 5000 });
+  } catch { throw Error('Cannot confirm exclusive access to the selected COM port.'); }
+}
+
+async function selectCom(configured) {
+  if (configured) {
+    if (!/^COM[1-9][0-9]{0,4}$/i.test(configured)) throw Error('Invalid COM port.');
+    return configured.toUpperCase();
+  }
+  const { stdout } = await runFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "Get-CimInstance Win32_SerialPort | Where-Object { $_.PNPDeviceID -match 'VID_10C4' } | ForEach-Object DeviceID"],
+  { windowsHide: true, timeout: 5000 });
+  const devices = stdout.trim().split(/\s+/).filter(name => /^COM[1-9][0-9]{0,4}$/.test(name));
+  if (devices.length !== 1) throw Error('Set comPort in config.local.json to the ESP32 COM port shown in Device Manager.');
+  return devices[0];
+}
+
+async function stopBackend(state, timeout = 8000) {
+  if (state.done) throw Error('Backend exited before an orderly shutdown could be verified.');
+  const before = state.lines;
+  await fs.writeFile(state.stopFile, '', { flag: 'wx' });
+  const deadline = Date.now() + timeout;
+  while (!(state.done && state.child.stderr.readableEnded) && Date.now() < deadline) await delay(100);
+  if (!state.done || !(state.shutdown > before && state.inhibit > state.shutdown)) {
+    throw Error('Backend shutdown or its new INHIBIT response was not confirmed. Disconnect servo power before recovery.');
+  }
+  await fs.unlink(state.stopFile);
+}
+
+function preparation(backend, scenario, state) {
+  if (!scenario || state.phase === 'cutting') return 'wait';
+  if (!backend) return 'start';
+  const freshInhibit = backend.inhibit > backend.approvedAt;
+  if (backend.profile !== scenario.profile) return !backend.used || freshInhibit ? 'replace' : 'wait';
+  if (state.count === 1 && state.phase === 'waiting' && backend.radarConnected &&
+      backend.ready && backend.closed && (!backend.used || (freshInhibit && backend.replay > backend.inhibit))) {
+    return 'approve';
+  }
+  return 'wait';
+}
+
+async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
+  const resolveScenario = await scenarios(root);
+  const settings = await fs.readFile(path.join(root, 'config.local.json'), 'utf8')
+    .then(text => { try { return JSON.parse(text.replace(/^\uFEFF/, '')); } catch { throw Error('Invalid local settings JSON.'); } },
+      error => { if (error.code === 'ENOENT') return {}; throw Error('Cannot read local settings.'); });
+  const backendExe = await asset(root, 'backend/elevsafe_backend.exe');
+  const emulatorExe = await asset(root, 'emulator/bin/radar-emulator/radar-emulator.exe');
+  const recordings = await fs.realpath(path.join(root, 'recordings'));
+  if (!(await fs.stat(recordings)).isDirectory()) throw Error('Missing recordings directory.');
+  const com = virtual ? null : await selectCom(settings.comPort);
+  const remoteControl = settings.remoteControl === true;
+  if (remoteControl && !/^[A-Za-z0-9_-]{32,256}$/.test(settings.controlLocalToken || '')) {
+    throw Error('Missing or invalid local control token.');
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  const authority = 'http://127.0.0.1:19800';
+  async function request(route, method = 'GET') {
+    const signal = AbortSignal.timeout(700);
+    const send = () => fetch(authority + '/v1/' + route, { method, redirect: 'error',
+      headers: { 'X-ElevSafe-Exhibit': token }, signal });
+    try {
+      return await send();
+    } catch (error) {
+      const cause = error.cause;
+      // Retry only when Winsock failed before sending the request.
+      if (cause?.code !== 'EFAULT' || (method !== 'GET' && cause.syscall !== 'connect')) throw error;
+      await delay(100, undefined, { signal });
+      return send();
+    }
+  }
+  async function readSelection() {
+    const response = await request('state');
+    if (!response.ok) throw Error('Emulator control refused.');
+    const [epoch, selected, phase, count] = (await response.text()).split('\n');
+    if (!/^\d+$/.test(epoch) || !['waiting', 'cutting', 'approved', 'streaming'].includes(phase) ||
+        !/^[01]$/.test(count)) throw Error('Invalid Emulator state response.');
+    return { epoch, selected, phase, count: Number(count) };
+  }
+
+  await portReleased(8080);
+  const runtime = path.join(root, '.runtime');
+  await fs.mkdir(runtime, { recursive: true });
+  const emulator = monitor(emulatorExe, ['--exhibit'], {
+    cwd: path.dirname(emulatorExe), stdio: 'ignore',
+    env: { ...process.env, ELEVSAFE_EXHIBIT_TOKEN: token, ELEVSAFE_EXHIBIT_RECORDINGS: recordings }
+  });
+  let stopping = false, backend, epoch, scenario, approved = false;
+  const interrupt = () => { stopping = true; };
+  process.on('SIGINT', interrupt);
+  try {
+    const deadline = Date.now() + 10000;
+    while (true) {
+      if (stopping) return;
+      if (emulator.done || Date.now() >= deadline) throw Error('Emulator exhibit control did not start.');
+      if (await readSelection().then(() => true, () => false)) break;
+      await delay(200);
+    }
+    console.log(virtual ? 'Virtual door only. Close the door and release administrator control before choosing a new PCR.'
+      : 'Close the physical door and release administrator control before choosing a new PCR in Radar Emulator.');
+    while (!stopping) {
+      if (emulator.done) throw Error('Emulator exited.');
+      if (backend?.done) throw Error('Backend exited. Playback approval has been withdrawn.');
+      const state = await readSelection();
+      if (epoch !== state.epoch) {
+        epoch = state.epoch;
+        approved = false;
+        scenario = null;
+        if (state.selected) {
+          try { scenario = await resolveScenario(state.selected); }
+          catch (error) { console.error(error.message); }
+          if (scenario) console.log('Selected ' + scenario.id + '. Waiting for door readiness.');
+        }
+      }
+      if (scenario && state.phase !== 'cutting') {
+        const action = preparation(backend, scenario, state);
+        if (action === 'replace') {
+          await stopBackend(backend);
+          backend = null;
+          await portReleased(8080);
+          if (com) await serialReleased(com);
+          continue; // Read the current selection again before starting a replacement.
+        }
+        if (action === 'start') {
+          const stopFile = path.join('.runtime', crypto.randomUUID() + '.stop');
+          const args = ['127.0.0.1', '29172', '--signal-config', scenario.cfg,
+            '--websocket', '--ws-bind', '127.0.0.1', '--ws-port', '8080', '--ws-periodic-snapshot',
+            '--radar-reconnect', '--radar-reconnect-eof', '--emulator-door-sim',
+            '--exhibit-initial-sync', '--lost-display', '--danger-display-stabilization'];
+          if (virtual) args.push('--model-exhibit-virtual');
+          else args.push('--model-exhibit-serial', com);
+          if (remoteControl) args.push('--ws-remote-control');
+          backend = monitor(backendExe, args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
+            env: { ...process.env, ELEVSAFE_EXHIBIT_STOP_FILE: stopFile,
+              ...(virtual && virtualReplay ? { ELEVSAFE_EXHIBIT_VIRTUAL_REPLAY: '1' } : {}),
+              CONTROL_LOCAL_TOKEN: remoteControl ? settings.controlLocalToken : '' } });
+          backend.profile = scenario.profile;
+          backend.stopFile = path.join(root, stopFile);
+          console.log('Backend PID ' + backend.child.pid + (virtual ? '. Virtual door readying.'
+            : '. Declare physical CLOSED with both buttons when the door is closed.'));
+        }
+        if (approved) {
+          if (!backend.ready) throw Error('Hardware readiness was lost during playback.');
+          if (!(await request('renew/' + epoch, 'POST')).ok) {
+            // An intervening GUI selection invalidates the old epoch server-side.
+            if ((await readSelection()).epoch === epoch) throw Error('Emulator approval renewal failed.');
+          }
+        } else if (!stopping && action === 'approve') {
+          const marker = backend.lines;
+          if ((await request('approve/' + epoch, 'POST')).ok) {
+            approved = backend.used = true;
+            backend.approvedAt = marker;
+            console.log('Playback approved for ' + scenario.id + ' on Backend PID ' + backend.child.pid + '.');
+          }
+        }
+      }
+      await delay(200);
+    }
+  } finally {
+    // Revoke the only playback lease and close Radar before stopping the Backend.
+    await request('shutdown', 'POST').catch(() => {});
+    try { if (backend) await stopBackend(backend); }
+    finally { process.removeListener('SIGINT', interrupt); }
+    console.log('Exhibit launcher stopped.');
+  }
+}
+
+if (require.main === module) {
+  main(__dirname, { virtual: process.argv.includes("--virtual") }).catch(error => { console.error('[exhibit] ' + error.message); process.exitCode = 1; });
+}
+module.exports = { main, monitor, stopBackend, portReleased, preparation };

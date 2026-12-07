@@ -19,8 +19,8 @@ namespace elevsafe::model
             bool fast;
         };
 
-        explicit ExhibitInitialSync(bool enabled, bool viewEstimator = false)
-            : phase_(enabled ? Phase::Waiting : Phase::Disabled), viewEstimator_(viewEstimator) {}
+        explicit ExhibitInitialSync(bool enabled, bool viewEstimator = false, bool endpointOnly = false)
+            : phase_(enabled ? Phase::Waiting : Phase::Disabled), viewEstimator_(viewEstimator), endpointOnly_(endpointOnly) {}
 
         bool pending() const { return phase_ == Phase::Waiting || phase_ == Phase::Moving; }
         bool moving() const { return phase_ == Phase::Moving; }
@@ -48,6 +48,8 @@ namespace elevsafe::model
             const bool opening = state == RadarState::OPEN || state == RadarState::OPENING;
             const auto command = opening ? Door::Command::Open : Door::Command::Close;
             const bool endpoint = state == RadarState::OPEN || state == RadarState::CLOSED;
+            // Managed replays may observe a provisional direction before B rejects a flip.
+            if (endpointOnly_ && !endpoint) return {};
             const bool atTarget = device == (opening ? Door::State::Open : Door::State::Closed);
 
             if (atTarget && (!last_ || finished))
@@ -75,7 +77,7 @@ namespace elevsafe::model
     private:
         Phase phase_;
         std::optional<RadarState> observed_;
-        bool viewEstimator_{}, confirmed_{};
+        bool viewEstimator_{}, endpointOnly_{}, confirmed_{};
         std::optional<Request> last_;
         HardwareBridge::Ticket ticket_{};
     };

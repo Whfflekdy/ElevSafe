@@ -525,6 +525,13 @@ namespace elevsafe
             const int backlog = static_cast<int>(std::min<std::size_t>(state.config.maxClients, 128));
             const char* stage = "open";
             state.acceptor.open(endpoint.protocol(), error);
+#ifndef _WIN32
+            if (!error)
+            {
+                stage = "reuse address";
+                state.acceptor.set_option(Tcp::acceptor::reuse_address(true), error);
+            }
+#endif
             if (!error)
             {
                 stage = "bind";

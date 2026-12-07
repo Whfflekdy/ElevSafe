@@ -1,15 +1,27 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Auto')]
 param(
-    [Parameter(Mandatory)][string]$BackendExe,
-    [Parameter(Mandatory)][string]$SignalConfig,
-    [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedBackendSha256,
-    [ValidatePattern('^COM[1-9][0-9]{0,4}$')][string]$ComPort = 'COM5',
-    [ValidateRange(1,65535)][int]$RadarPort = 29172,
-    [ValidateRange(1,65535)][int]$WsPort = 8080,
-    [switch]$RemoteControl
+    [Parameter(Mandatory, ParameterSetName = 'Explicit')][string]$BackendExe,
+    [Parameter(Mandatory, ParameterSetName = 'Explicit')][string]$SignalConfig,
+    [Parameter(ParameterSetName = 'Explicit')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedBackendSha256,
+    [Parameter(ParameterSetName = 'Explicit')][ValidatePattern('^COM[1-9][0-9]{0,4}$')][string]$ComPort = 'COM5',
+    [Parameter(ParameterSetName = 'Explicit')][ValidateRange(1,65535)][int]$RadarPort = 29172,
+    [Parameter(ParameterSetName = 'Explicit')][ValidateRange(1,65535)][int]$WsPort = 8080,
+    [Parameter(ParameterSetName = 'Explicit')][switch]$RemoteControl,
+    [Parameter(ParameterSetName = 'Auto')][switch]$Virtual
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PSCmdlet.ParameterSetName -eq 'Auto') {
+    $node = Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $version = & $node.Source --version
+    if ($LASTEXITCODE -ne 0 -or $version -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 20) {
+        throw 'Node.js 20 or newer is required.'
+    }
+    $runnerArgs = @()
+    if ($Virtual) { $runnerArgs += '--virtual' }
+    & $node.Source (Join-Path $PSScriptRoot 'scenario-runner.js') @runnerArgs
+    exit $LASTEXITCODE
+}
 $exe = (Resolve-Path -LiteralPath $BackendExe).Path
 $cfg = (Resolve-Path -LiteralPath $SignalConfig).Path
 if ($ExpectedBackendSha256 -and (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $ExpectedBackendSha256) {

@@ -25,6 +25,7 @@
 #include <chrono>
 #include <csignal>
 #include <exception>
+#include <filesystem>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -778,7 +779,8 @@ int main(int argc, char** argv)
                         .estimatedCloseTravel = exhibitDemo ? elevsafe::door_timing::closeMs : 0,
                         .syncOpenTravel = exhibitInitialSync ? elevsafe::door_timing::initialSyncOpenMs : 0,
                         .syncCloseTravel = exhibitInitialSync ? elevsafe::door_timing::initialSyncCloseMs : 0}, true),
-                    exhibitDemo ? Mode::ExhibitVirtual : Mode::TimedVirtual, exhibitInitialSync);
+                    exhibitDemo ? Mode::ExhibitVirtual : Mode::TimedVirtual, exhibitInitialSync,
+                    exhibitInitialSync && std::getenv("ELEVSAFE_EXHIBIT_VIRTUAL_REPLAY") != nullptr);
         }
         else if (modelVirtual || modelFeedback)
         {
@@ -800,6 +802,26 @@ int main(int argc, char** argv)
                 std::osyncstream(std::cerr) << "[model] submission rejected (unavailable or full): " << model::name(request) << '\n';
         };
         RadarSignals signals(reconnectEnabled || emulatorDoorSim);
+        std::jthread exhibitStopWatcher;
+        const char* stopFile = std::getenv("ELEVSAFE_EXHIBIT_STOP_FILE");
+        const bool managedExhibit = stopFile && *stopFile && exhibitInitialSync && reconnectEnabled;
+        if (managedExhibit)
+        {
+            exhibitStopWatcher = std::jthread([path = std::filesystem::path(stopFile), bridge = device.get()](std::stop_token stop) {
+                while (!stop.stop_requested())
+                {
+                    std::error_code error;
+                    if (std::filesystem::is_regular_file(path, error))
+                    {
+                        std::osyncstream(std::cerr) << "[exhibit-launcher] shutdown requested\n";
+                        if (bridge) bridge->requestInhibit(true);
+                        radarStop.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            });
+        }
         elevsafe::RadarReconnectBudget retryBudget;
         // Accessed only by the Radar owner thread, including its synchronous callbacks.
         bool arrivalPending = emulatorAutoCycle;
@@ -865,7 +887,7 @@ int main(int argc, char** argv)
             model::ExhibitDoorCycle exhibitCycle;
             const bool viewEstimator = exhibitInitialSync && sessionConfig &&
                 !elevsafe::sp::DoorStateConfig::fromConfig(*sessionConfig).motion_enabled;
-            model::ExhibitInitialSync initialSync(exhibitInitialSync && session == 1, viewEstimator);
+            model::ExhibitInitialSync initialSync(exhibitInitialSync && session == 1, viewEstimator, managedExhibit);
             const auto cancelInitialSync = [&]
             {
                 if (!initialSync.pending()) return;
@@ -1067,14 +1089,14 @@ int main(int argc, char** argv)
             std::optional<elevsafe::sp::DoorState> lastDoorState;
             client.setFrameCallback([&pipeline, &client, &signal, &abProfile, benchmarkMode, quietFrames,
                 &summaryPrinted, &lastRadarObservationAt, reconnectEnabled, &firstTimestamp, &lastDoorState, &tracking, &websocket, &snapshotsPublished, &periodic,
-                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor, exhibitInitialSync, viewEstimator, &device, &retryBudget, session, &lastCRequest, &lastCInput](const elevsafe::RadarFrame& frame)
+                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor, exhibitInitialSync, viewEstimator, &device, &retryBudget, session, &lastCRequest, &lastCInput, managedExhibit](const elevsafe::RadarFrame& frame)
             {
                 if (!benchmarkMode && !firstTimestamp)
                 {
                     firstTimestamp = frame.timestampUs;
                     if (exhibitInitialSync && session > 1 && device->takeReplayDeclaration())
                     {
-                        initialSync = model::ExhibitInitialSync(true, viewEstimator);
+                        initialSync = model::ExhibitInitialSync(true, viewEstimator, managedExhibit);
                         // A locally confirmed replay is a new recovery epoch. Plain reconnects never reset it.
                         retryBudget = {};
                         std::osyncstream(std::cerr) << "[initial-sync] armed for replay session=" << session << '\n';
