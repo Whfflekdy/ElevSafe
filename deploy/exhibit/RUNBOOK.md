@@ -51,7 +51,7 @@ $ingest = Read-Host '학교에서 제공한 /ingest 주소, 키 제외'
 
 ## 공통 시연 모드
 
-`Start-ElevSafe.ps1`을 인자 없이 실행하면 같은 위치의 `scenario-map.json`을 읽고
+`Start-ElevSafe.ps1`을 인자 없이 실행하면 같은 위치의 고정 `scenario-map.json` 또는 아래 폴더 구성을 읽고
 Radar Emulator를 `--exhibit`로 시작합니다. Emulator의 Default record 또는
 Launchpad에서 시나리오를 한 번 선택합니다. 시연 모드의 Launchpad 선택은 버튼을 놓아도 유지됩니다.
 같은 파일을 새 PCR 세션으로 시작하려면 **Replay selected scenario**를 누릅니다.
@@ -206,3 +206,42 @@ S3-7 → S4-4 → S3-7 → S4-5 → S3-7 순서로 Windows GUI에서 검증했�
    전환 후 연결이 돌아오지 않으면 이전 Backend가 종료됐는지, WebSocket 8080과
    Radar 29172가 다른 프로그램에 점유됐는지 확인합니다. INHIBIT가 확인되지 않으면
    다음 재생을 시작하기 전에 원인을 확인합니다. 실물은 서보 전원을 분리합니다.
+
+### 폴더로 cfg와 배경 맵 자동 적용
+
+기존 scenario-map.json이 있는 패키지는 고정 매핑과 사전 등록 SHA-256 검사를 계속 사용합니다.
+새 폴더 방식은 맵이 없는 **별도 패키지**에서 같은 Start-ElevSafe.ps1로 자동 활성화합니다.
+
+- PCR이 있는 폴더에서 시작해 recordings/까지 올라가며 가장 가까운 cfg를 사용합니다.
+  해당 폴더의 cfg가 여러 개이거나 상위에도 cfg가 없으면 시작을 거부합니다.
+- cfg의 기존 파일명을 유지할 수 있습니다. background.map_path는 패키지 내부의 상대 경로여야
+  하며, 파일명 추정 없이 cfg에서 읽습니다. 외부 경로·링크·junction은 거부합니다.
+- 올바른 폴더에 PCR을 복사한 뒤 런처를 다시 실행하면 기존 Emulator 전체 목록에서 선택할 수
+  있습니다. 실행 중 추가한 PCR은 다음 실행부터 사용합니다. 회차별 번호 규칙은 없습니다.
+- 실행 전에 PCR·cfg·배경 맵을 .runtime 아래에 복사하고 해시와 원본의 복사 중 변경 여부를
+  확인합니다. 실행 중 원본을 편집해도 현재 복사본에는 반영되지 않습니다. 승인 전에 복사본의
+  해시를 다시 검사합니다. cfg와 배경 맵의 해시 조합으로 Backend 재사용 여부를 결정합니다.
+- 폴더 방식의 해시는 **실행 시작 시 읽은 파일의 일관성**을 확인합니다. 사전 승인된 파일과의
+  비교가 필요한 공식 패키지에는 기존 고정 매핑을 사용합니다. .runtime을 직접 편집하지 마세요.
+- 정상 종료 시 Backend의 INHIBIT 응답과 종료, Emulator 종료를 확인한 뒤 해당 실행의
+  `.runtime/folder-*` 복사본을 지웁니다. 초기 복사나 검증에 실패해도 생성 중이던 복사본을 지웁니다.
+- 강제 종료 또는 종료 확인 실패 후에는 복사본이 남을 수 있습니다. 다음 실행은 새 복사본을
+  사용합니다. 이전 복사본은 해당 Backend와 Emulator가 모두 종료된 것을 확인한 뒤 정리합니다.
+
+```text
+deploy/exhibit/
+  recordings/
+    r03/
+      elevator_3rd.cfg
+      s3-7_t01/s3-7_t01.pcr
+      s4-4_t01/s4-4_t01.pcr
+    r05/
+      elevator_5th.cfg
+      s4-5_t04/s4-5_t04.pcr
+    data/background/
+      elevator_3rd_bg.csv
+      elevator_5th_bg.csv
+```
+
+이 예시에서 cfg는 ../data/background/ 아래의 맵을 참조합니다. 다른 프로필이 필요한
+하위 폴더에는 개별 cfg를 둘 수 있습니다. 표준 시작 방법과 정상 종료 순서는 동일합니다.

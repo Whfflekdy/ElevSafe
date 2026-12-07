@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs/promises');
+const { createReadStream } = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
@@ -9,16 +10,32 @@ function inside(root, target) {
   return relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 }
 
-async function asset(root, relative) {
+function assetPath(root, relative) {
   if (typeof relative !== 'string' || !/^[a-zA-Z0-9_.\/-]+$/.test(relative) ||
       relative.split('/').some(part => !part || part === '.' || part === '..')) {
     throw Error('A package asset path is not a supported relative path.');
   }
-  const resolved = await fs.realpath(path.join(root, relative)).catch(() => null);
+  return path.join(root, relative);
+}
+
+async function asset(root, relative) {
+  const resolved = await fs.realpath(assetPath(root, relative)).catch(() => null);
   if (!resolved || !inside(root, resolved) || !(await fs.stat(resolved)).isFile()) {
     throw Error('Missing or out-of-package asset: ' + relative);
   }
   return resolved;
+}
+
+async function sha256(file) {
+  const hash = crypto.createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+async function backgroundReference(cfg) {
+  const references = [...(await fs.readFile(cfg, 'utf8')).matchAll(/^\s*background\.map_path\s*=\s*([^#\r\n]+)(?:#[^\r\n]*)?$/gm)];
+  if (references.length !== 1) throw Error('The cfg must name exactly one background map.');
+  return references[0][1].trim();
 }
 
 async function scenarios(root) {
@@ -47,16 +64,14 @@ async function scenarios(root) {
     if (!entry) throw Error('Unregistered PCR. Select a registered scenario.');
     const files = await Promise.all(['pcr', 'cfg', 'background'].map(async field => {
       const file = await asset(root, entry[field]);
-      const hash = crypto.createHash('sha256').update(await fs.readFile(file)).digest('hex');
+      const hash = await sha256(file);
       if (hash !== String(entry[field + 'Sha256']).toLowerCase()) {
         throw Error('SHA-256 mismatch for ' + field + ' in ' + entry.id);
       }
       return file;
     }));
-    const references = [...(await fs.readFile(files[1], 'utf8')).matchAll(/^\s*background\.map_path\s*=\s*([^#\r\n]+)(?:#[^\r\n]*)?$/gm)];
-    if (references.length !== 1) throw Error('The cfg must name exactly one background map.');
-    const background = await fs.realpath(path.resolve(path.dirname(files[1]), references[0][1].trim()))
-      .catch(() => null);
+    const reference = await backgroundReference(files[1]);
+    const background = await fs.realpath(path.resolve(path.dirname(files[1]), reference)).catch(() => null);
     if (background !== files[2]) throw Error('The cfg background map differs from the registered map.');
     return {
       id: entry.id,
@@ -66,4 +81,4 @@ async function scenarios(root) {
   };
 }
 
-module.exports = { asset, scenarios };
+module.exports = { asset, assetPath, backgroundReference, scenarios, sha256 };

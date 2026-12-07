@@ -9,6 +9,7 @@ const crypto = require('node:crypto');
 const { createInterface } = require('node:readline');
 const { setTimeout: delay } = require('node:timers/promises');
 const { asset, scenarios } = require('./scenarios');
+const { prepareFolderScenarios } = require('./folder-scenarios');
 
 const runFile = promisify(execFile);
 
@@ -127,14 +128,16 @@ async function requestWithRetry(route, method, send, log = console.warn) {
 }
 
 async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
-  const resolveScenario = await scenarios(root);
+  const hasMap = await fs.lstat(path.join(root, 'scenario-map.json')).then(() => true, error => {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  });
+  const fixedResolver = hasMap ? await scenarios(root) : null;
   const settings = await fs.readFile(path.join(root, 'config.local.json'), 'utf8')
     .then(text => { try { return JSON.parse(text.replace(/^\uFEFF/, '')); } catch { throw Error('Invalid local settings JSON.'); } },
       error => { if (error.code === 'ENOENT') return {}; throw Error('Cannot read local settings.'); });
   const backendExe = await asset(root, 'backend/elevsafe_backend.exe');
   const emulatorExe = await asset(root, 'emulator/bin/radar-emulator/radar-emulator.exe');
-  const recordings = await fs.realpath(path.join(root, 'recordings'));
-  if (!(await fs.stat(recordings)).isDirectory()) throw Error('Missing recordings directory.');
   const com = virtual ? null : await selectCom(settings.comPort);
   const remoteControl = settings.remoteControl === true;
   if (remoteControl && !/^[A-Za-z0-9_-]{32,256}$/.test(settings.controlLocalToken || '')) {
@@ -159,6 +162,10 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
   await portReleased(8080);
   const runtime = path.join(root, '.runtime');
   await fs.mkdir(runtime, { recursive: true });
+  const folder = hasMap ? null : await prepareFolderScenarios(root, runtime);
+  const recordings = folder?.recordings ?? await fs.realpath(path.join(root, 'recordings'));
+  if (!(await fs.stat(recordings)).isDirectory()) throw Error('Missing recordings directory.');
+  const resolveScenario = folder?.resolve ?? fixedResolver;
   const emulator = monitor(emulatorExe, ['--exhibit'], {
     cwd: path.dirname(emulatorExe), stdio: 'ignore',
     env: { ...process.env, ELEVSAFE_EXHIBIT_TOKEN: token, ELEVSAFE_EXHIBIT_RECORDINGS: recordings }
@@ -229,6 +236,11 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
             if ((await readSelection()).epoch === epoch) throw Error('Emulator approval renewal failed.');
           }
         } else if (!stopping && action === 'approve') {
+          if (folder) {
+            try { await folder.resolve(state.selected); }
+            catch (error) { console.error(error.message); scenario = null; continue; }
+          }
+          if (stopping) break;
           const marker = backend.lines;
           if ((await request('approve/' + epoch, 'POST')).ok) {
             approved = backend.used = true;
@@ -244,6 +256,12 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
     await request('shutdown', 'POST').catch(() => {});
     try { if (backend) await stopBackend(backend); }
     finally { process.removeListener('SIGINT', interrupt); }
+    if (folder) {
+      const deadline = Date.now() + 3000;
+      while (!emulator.done && Date.now() < deadline) await delay(100);
+      if (emulator.done) await folder.close();
+      else console.warn('Emulator exit was not confirmed. Retaining its folder snapshot.');
+    }
     console.log('Exhibit launcher stopped.');
   }
 }
