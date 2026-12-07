@@ -264,17 +264,28 @@ void testDoorMotionReopen() {
     c.view_zone = {-0.44f, 0.44f, -2.88f, -0.18f, 0.1f, 2.1f};
     c.motion_enabled = true;
     c.motion_zone = {-0.6f, 0.6f, -0.18f, 0.27f, 1.8f, 2.4f};
-    DoorStateEstimator d(c);
 
-    for (int i = 0; i < 10; ++i) d.update(doorLeafPoints(30, 0.15f));   // 열림
-    for (int i = 0; i < 20; ++i) d.update(Frame{});                     // 열린 채 멈춤
-    for (int i = 0; i < 10; ++i) d.update(doorLeafPoints(30, -0.15f));  // 닫히는 중
-    EXPECT(d.state() == DoorState::CLOSING);
-    for (int i = 0; i < 6; ++i)  d.update(doorLeafPoints(30, 0.15f));   // 멈추지 않고 바로 다시 열림
-    for (int i = 0; i < 4; ++i)  d.update(Frame{});                     // 창 평균이 반대 방향으로 넘어감
-    EXPECT(d.state() == DoorState::OPENING);                             // 다시 열리는 중으로 바뀜 (A 리뷰, PR #58)
-    for (int i = 0; i < 16; ++i) d.update(Frame{});                     // 열린 채 멈춤
-    EXPECT(d.state() == DoorState::OPEN);   // 누적 합이었다면 −45+27 = −18 → CLOSED로 틀림
+    // 막대 거르기 끔(0)과 3~6차 cfg 값(0.3) 모두에서 같아야 함 (#91 리뷰):
+    // 다시 열림은 방향이 한 번만 바뀌므로 막대로 보면 안 됨
+    for (float max_flip : {0.0f, 0.3f}) {
+        c.motion_max_flip = max_flip;
+        DoorStateEstimator d(c);
+
+        for (int i = 0; i < 10; ++i) d.update(doorLeafPoints(30, 0.15f));   // 열림
+        for (int i = 0; i < 20; ++i) d.update(Frame{});                     // 열린 채 멈춤
+        for (int i = 0; i < 10; ++i) d.update(doorLeafPoints(30, -0.15f));  // 닫히는 중
+        EXPECT(d.state() == DoorState::CLOSING);
+        for (int i = 0; i < 6; ++i)  d.update(doorLeafPoints(30, 0.15f));   // 멈추지 않고 바로 다시 열림
+        for (int i = 0; i < 4; ++i)  d.update(Frame{});                     // 창 평균이 반대 방향으로 넘어감
+        EXPECT(d.state() == DoorState::OPENING);                             // 다시 열리는 중으로 바뀜 (A 리뷰, PR #58)
+        for (int i = 0; i < 16; ++i) d.update(Frame{});                     // 열린 채 멈춤
+        EXPECT(d.state() == DoorState::OPEN);   // 누적 합이었다면 −45+27 = −18 → CLOSED로 틀림
+
+        // 다 열린 뒤 다시 닫힘까지 (되돌림이 다음 움직임에 영향을 주지 않는지)
+        for (int i = 0; i < 10; ++i) d.update(doorLeafPoints(30, -0.15f));
+        for (int i = 0; i < 20; ++i) d.update(Frame{});
+        EXPECT(d.state() == DoorState::CLOSED);
+    }
 }
 
 // 시작 상태와 재연결 이어받기 (11/26)
