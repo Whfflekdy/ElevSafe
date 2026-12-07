@@ -24,8 +24,18 @@ void testThresholdLowPhaseRetention() {
   sm.update({0.5, elevsafe::DoorState::OPEN, {{2, elevsafe::Zone::DOOR, 0.0f,  0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
   auto r2 = sm.update({1.0, elevsafe::DoorState::OPEN, {{2, elevsafe::Zone::CABIN, 0.0f, 0.6f, 0.55f, 0.0f, 0.3f, 35, 0.0f, true}}});
   assert(!r2.tracks.empty() && r2.tracks[0].phase == elevsafe::Phase::ENTERING && r2.door_command == elevsafe::DoorCommand::HOLD);
+
+  sm.reset();
+  sm.update({0.0, elevsafe::DoorState::OPEN, {{3, elevsafe::Zone::DOOR, 0.0f, -0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
+  sm.update({0.5, elevsafe::DoorState::OPEN, {{3, elevsafe::Zone::DOOR, 0.0f,  0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
+  sm.update({1.0, elevsafe::DoorState::OPEN, {{3, elevsafe::Zone::DOOR, 0.0f,  0.2f, 0.55f, 0.0f, 0.3f, 35, 0.0f, true}}});
+  auto r3 = sm.update({1.5, elevsafe::DoorState::OPEN, {}});
+  assert(r3.door_command == elevsafe::DoorCommand::HOLD);
+  auto r4 = sm.update({6.0, elevsafe::DoorState::OPEN, {}});
+  assert(r4.door_command == elevsafe::DoorCommand::HOLD);
 }
 int main() {
+  testThresholdLowPhaseRetention();
   const double dt = 0.1;
   { // 1) 출입: DOOR 통과 중 HOLD → CABIN 진입 후 close_wait 뒤 CLOSE
     StateMachine sm; double t = 0; Output o;

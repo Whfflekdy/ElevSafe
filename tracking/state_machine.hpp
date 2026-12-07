@@ -160,7 +160,6 @@ class StateMachine {
 
     doorLogic(in.door, occupied, t, out);
 
-    for (const auto& ld : lost_dangers_) if (ld.door_phase) { occupied = true; door_danger = true; }
     if (door_danger && open_since_ >= 0 &&
         t - open_since_ >= cfg_.door_open_max_sec - cfg_.door_open_warn_lead_sec)
       out.door_open_limit_warning = true;
@@ -235,7 +234,7 @@ class StateMachine {
     if (p.id >= 0 && p.zone == Zone::CABIN && p.z_top <= cfg_.threshold_low_z_m && k.phase == Phase::INSIDE) {
         const double r2 = cfg_.inherit_radius_m * cfg_.inherit_radius_m;
         for (const auto& kv : tracks_) {
-          if (kv.first != p.id && (kv.second.phase == Phase::ENTERING || kv.second.phase == Phase::EXITING) && (t - kv.second.last_seen) <= 1.5) {
+          if (kv.first != p.id && (kv.second.phase == Phase::ENTERING || kv.second.phase == Phase::EXITING) && (t - kv.second.last_seen) > 1e-6 && (t - kv.second.last_seen) <= 1.5) {
             const double dx = p.x - kv.second.last_x, dy = p.y - kv.second.last_y;
             if (dx * dx + dy * dy <= r2) { k.phase = kv.second.phase; break; }
           }
