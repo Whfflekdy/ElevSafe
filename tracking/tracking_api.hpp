@@ -132,7 +132,8 @@ public:
             }
             if (o.lost) {
                 // 닫힌 캐빈 안 승객은 더 오래 표시 (다인원 가려짐 깜빡임 완화)
-                const double grace = inside_closed ? cabin_closed_grace_s_ : display_grace_s_;
+                double grace = inside_closed ? cabin_closed_grace_s_ : display_grace_s_;
+                if (o.safety != elevsafe::Safety::NORMAL && danger_display_grace_s_ > grace) grace = danger_display_grace_s_;
                 o.visible = (o.time_since_update_s <= grace);
                 const double ratio = (grace > 0) ? (o.time_since_update_s / grace) : 1.0;
                 o.display_alpha = o.visible ? static_cast<float>(1.0 - 0.7 * ratio) : 0.0f;
@@ -208,7 +209,8 @@ private:
     ClusterParams cluster_;
     int min_points_;
     elevsafe::StateMachine sm_;
-    double display_grace_s_ = 0.5;   // LOST 표시 유예 [s]. 끊김이 남으면 1.0 까지 올려볼 것
+    double display_grace_s_ = 0.5;
+    double danger_display_grace_s_ = 5.0;   // LOST 표시 유예 [s]. 끊김이 남으면 1.0 까지 올려볼 것
     // 문 닫힘 표시 정리용 캐빈 경계 [m] (3~6차 cfg cabin ROI: x ±0.75, y ~1.47)
     static constexpr double kCabinHalfWidth = 0.75, kCabinYMax = 1.47, kInsideYMin = 0.0;
     double cabin_closed_grace_s_ = 5.0;   // 문 닫힘 + 캐빈·문턱 승객의 LOST 표시 유예 [s] (TrackerConfig::max_age_s 5초와 같게)
