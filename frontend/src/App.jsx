@@ -267,7 +267,7 @@ function App() {
       setDoorState(data.door_state);
     }
 
-    if (data.measured_door_state === undefined || data.measured_door_state === null) {
+    if (!('measured_door_state' in data) || data.measured_door_state === undefined) {
       setMeasuredDoorState(null);
     } else if (['UNKNOWN', 'OPEN', 'CLOSED', 'OPENING', 'CLOSING'].includes(data.measured_door_state)) {
       setMeasuredDoorState(data.measured_door_state);
@@ -304,7 +304,6 @@ function App() {
       const hasValidMeasuredDoorState =
         !('measured_door_state' in data) ||
         data.measured_door_state === undefined ||
-        data.measured_door_state === null ||
         (isNonEmptyString(data.measured_door_state) &&
           validDoorStates.includes(data.measured_door_state));
 
@@ -429,7 +428,12 @@ function App() {
         setIsRadarStale(false);
         isDataLostRef.current = false;
         setIsDataLost(false);
+        setDoorState('UNKNOWN');
         setMeasuredDoorState(null);
+        setDoorCommand(null);
+        setPassengers([]);
+        setTimestampUs(null);
+        setSelectedDot(null);
       };
       ws.onmessage = event => receiveMessage(event.data);
       
