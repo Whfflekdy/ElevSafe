@@ -18,22 +18,67 @@ void testThresholdLowPhaseRetention() {
   sm.update({0.0, elevsafe::DoorState::OPEN, {{1, elevsafe::Zone::DOOR, 0.0f, -0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
   sm.update({0.5, elevsafe::DoorState::OPEN, {{1, elevsafe::Zone::DOOR, 0.0f,  0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
   auto r1 = sm.update({1.0, elevsafe::DoorState::OPEN, {{1, elevsafe::Zone::CABIN, 0.0f, 0.6f, 1.70f, 0.0f, 0.9f, 40, 0.1f, true}}});
-  assert(!r1.tracks.empty() && r1.tracks[0].phase == elevsafe::Phase::INSIDE);
+  CHECK(!r1.tracks.empty() && r1.tracks[0].phase == elevsafe::Phase::INSIDE);
   sm.reset();
   sm.update({0.0, elevsafe::DoorState::OPEN, {{2, elevsafe::Zone::DOOR, 0.0f, -0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
   sm.update({0.5, elevsafe::DoorState::OPEN, {{2, elevsafe::Zone::DOOR, 0.0f,  0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
   auto r2 = sm.update({1.0, elevsafe::DoorState::OPEN, {{2, elevsafe::Zone::CABIN, 0.0f, 0.6f, 0.55f, 0.0f, 0.3f, 35, 0.0f, true}}});
-  assert(!r2.tracks.empty() && r2.tracks[0].phase == elevsafe::Phase::ENTERING && r2.door_command == elevsafe::DoorCommand::HOLD);
+  CHECK(!r2.tracks.empty() && r2.tracks[0].phase == elevsafe::Phase::ENTERING && r2.door_command == elevsafe::DoorCommand::HOLD);
 
   sm.reset();
   sm.update({0.0, elevsafe::DoorState::OPEN, {{3, elevsafe::Zone::DOOR, 0.0f, -0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
   sm.update({0.5, elevsafe::DoorState::OPEN, {{3, elevsafe::Zone::DOOR, 0.0f,  0.1f, 1.70f, 0.0f, 0.9f, 40, 0.3f, true}}});
   sm.update({1.0, elevsafe::DoorState::OPEN, {{3, elevsafe::Zone::DOOR, 0.0f,  0.2f, 0.55f, 0.0f, 0.3f, 35, 0.0f, true}}});
   auto r3 = sm.update({1.5, elevsafe::DoorState::OPEN, {}});
-  assert(r3.door_command == elevsafe::DoorCommand::HOLD);
+  CHECK(r3.door_command == elevsafe::DoorCommand::HOLD);
   auto r4 = sm.update({6.0, elevsafe::DoorState::OPEN, {}});
-  assert(r4.door_command == elevsafe::DoorCommand::HOLD);
+  CHECK(r4.door_command == elevsafe::DoorCommand::HOLD);
 }
+
+// 출입구에서 넘어진 뒤 30초 동안 안 보여도(승계 대기) CLOSE 가 나가면 안 됨: lost_dangers_ 는 doorLogic 전에 반영돼야 함
+static void testDoorFallLostKeepsHold() {
+  Config c; c.inherit_buffer_sec = 60.0;     // 승계 대기 시간을 길게 해서 lost_dangers_ 효과만 확인
+  StateMachine sm(c); const double d = 0.05; double t = 0; Output o;
+  for (int i = 0; i < 60; ++i, t += d) o = step(sm, t, DoorState::OPEN, {P(1, Zone::DOOR, -0.30f + 0.005f * i, 1.7f)});
+  CHECK(!o.tracks.empty() && o.tracks[0].phase == Phase::ENTERING);
+  for (int i = 0; i < 5; ++i, t += d) o = step(sm, t, DoorState::OPEN, {P(1, Zone::DOOR, 0.0f, 1.7f - 0.28f * (i + 1))});
+  for (int i = 0; i < 20; ++i, t += d) o = step(sm, t, DoorState::OPEN, {P(1, Zone::DOOR, 0.0f, 0.3f)});
+  CHECK(o.safety_state == Safety::FALL);
+  const double t_lost = t;
+  while (t - t_lost < 30.0) { o = step(sm, t, DoorState::OPEN, {}); t += d; }   // 30초 동안 안 보임 (트랙은 12초 뒤 삭제)
+  CHECK(o.door_command == DoorCommand::HOLD);   // 승계 대기 중이므로 CLOSE 가 나가면 안 됨
+}
+
+// 누운 채 처음 잡힌 트랙: baseline 이 낮아도 누운 높이를 "서 있음"으로 보지 않아야 함
+// (stand_min_z_m 없으면 FALL → 5초 뒤 NORMAL → 다시 FALL 반복, IMMOBILE 안 됨. S4-3_t01·S4-7_t02·S4-11_t05)
+void testLyingBornKeepsFall() {
+  StateMachine sm; Output o; bool back_to_normal = false, fell = false;
+  for (int i = 0; i <= 600; ++i) {
+    const double t = i * 0.1;
+    o = step(sm, t, DoorState::CLOSED, {P(1, Zone::CABIN, 0.6f, 0.30f)});
+    if (o.safety_state != Safety::NORMAL) fell = true;
+    else if (fell) back_to_normal = true;
+  }
+  CHECK(fell);
+  CHECK(!back_to_normal);
+  CHECK(o.safety_state == Safety::IMMOBILE);
+}
+
+// 무릎부터 천천히 내려가는 2단계 낙상(0.70 m에서 멈춤, 급하강 속도 아님): 문이 열린 출입구 진입 중이면 FALL, 문이 닫혀 있거나 캐빈 안이면 FALL 아님
+// (출입구 기준 two_stage_door_max_z_m 0.92 / 그 밖 two_stage_max_z_m 0.62. S4-11_t05 대 S1-11_t01)
+static Safety kneelAt(DoorState door, Zone zone) {
+  StateMachine sm; Output o; double t = 0;
+  for (int i = 0; i < 25; ++i, t += 0.1) o = step(sm, t, door, {P(1, zone, -0.30f + 0.01f * i, 1.70f)});
+  for (int i = 1; i <= 24; ++i, t += 0.1) o = step(sm, t, door, {P(1, zone, -0.05f, 1.70f - 0.0425f * i)});
+  for (int i = 0; i < 20; ++i, t += 0.1) o = step(sm, t, door, {P(1, zone, -0.05f, 0.68f)});
+  return o.safety_state;
+}
+void testDoorTwoStageOnlyWhenOpen() {
+  CHECK(kneelAt(DoorState::OPEN, Zone::DOOR) == Safety::FALL);
+  CHECK(kneelAt(DoorState::CLOSED, Zone::DOOR) == Safety::NORMAL);
+  CHECK(kneelAt(DoorState::OPEN, Zone::CABIN) == Safety::NORMAL);
+}
+
 int main() {
   testThresholdLowPhaseRetention();
   const double dt = 0.1;
@@ -197,6 +242,9 @@ int main() {
     CHECK(o.safety_state == Safety::IMMOBILE);            // 끊김이 있어도 IMMOBILE 확정
     CHECK(!o.tracks.empty() && o.tracks[0].id == 1);
   }
+  testDoorFallLostKeepsHold();
+  testLyingBornKeepsFall();
+  testDoorTwoStageOnlyWhenOpen();
   std::printf(fails ? "FAILED %d\n" : "ALL PASSED\n", fails);
   return fails != 0;
 }

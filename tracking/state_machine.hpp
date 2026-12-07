@@ -45,6 +45,7 @@ struct Config {
   double two_stage_window_sec = 3.5;
   double two_stage_drop_m    = 0.80;
   double two_stage_max_z_m   = 0.62;
+  double two_stage_door_max_z_m = 0.92;  // 문이 열려 있고 출입구(ENTERING/EXITING) 트랙이면 2단계 낙상 높이 기준을 넉넉히 (문턱 낙상 S4-11). 그 밖(캐빈 안·문 닫힘)은 위 0.62 유지
   double baseline_band_m     = 0.15;  // 평소 높이 갱신 허용 범위(쪼그려 앉기가 기준을 끌어내리지 않게)
   double baseline_alpha      = 0.05;
   double warmup_sec          = 2.0;   // 트랙 생성 후 FALL 판정 보류, baseline은 이 구간 중앙값
@@ -57,6 +58,7 @@ struct Config {
   double abs_floor_z_m       = 0.45;
   double abs_floor_hold_sec  = 2.5;  // z_top 이 abs_floor_z_m 이하로 이만큼 유지되면 FALL (바닥에 누운 채 시작한 트랙용)
   double stand_margin_m      = 0.25;  // baseline - margin 이상이면 서 있음
+  double stand_min_z_m       = 1.00;  // 회복(일어남)으로 보려면 머리가 이 높이 이상이어야 함 (누운 채 생긴 트랙은 baseline 이 낮아 누운 채로 "서 있음"이 되던 문제)
   double recover_hold_sec    = 5.0;   // 회복 유지 시간(초기값)
   double immobile_sec        = 40.0;  // IMMOBILE 기준(초기값, 출입구·내부 공통)
   bool   use_doppler_gate    = true;  // 낮은 자세여도 움직임이 크면 IMMOBILE 타이머 리셋
@@ -113,6 +115,7 @@ class StateMachine {
 
   Output update(const FrameInput& in) {
     const double t = in.t;
+    door_ = in.door;
     for (const auto& p : in.persons) updateTrack(tracks_[p.id], p, t);
     for (auto it = tracks_.begin(); it != tracks_.end();) {
       // 미확정 DOOR 트랙(id < 0)은 즉시 사라지면 바로 정리, 확정 트랙은 grace 적용
@@ -158,6 +161,9 @@ class StateMachine {
     if (in.door == DoorState::OPEN) { if (open_since_ < 0) open_since_ = t; }
     else open_since_ = -1;
 
+    // 출입구에서 넘어진 뒤(또는 문턱에서 낮은 자세로) 사라진 승객(승계 대기 중)도 문턱 점유로 봄 → doorLogic 전에 반영해야 HOLD 에 들어감
+    for (const auto& ld : lost_dangers_) if (ld.door_phase) { occupied = true; door_danger = true; }
+
     doorLogic(in.door, occupied, t, out);
 
     if (door_danger && open_since_ >= 0 &&
@@ -189,7 +195,7 @@ class StateMachine {
 
   void updateTrack(Track& k, const PersonObs& p, double t) {
     k.last_seen = t; k.zone = p.zone;
-    k.last_x = p.x; k.last_y = p.y; k.last_z = p.z_top; k.last_z = p.z_top;
+    k.last_x = p.x; k.last_y = p.y; k.last_z = p.z_top;
     if (!p.measured) return;             // 예측(LOST) 프레임은 z/y 이력에 넣지 않음
     if (k.first_t < 0) {
       k.first_t = t;
@@ -234,7 +240,7 @@ class StateMachine {
     if (p.id >= 0 && p.zone == Zone::CABIN && p.z_top <= cfg_.threshold_low_z_m && k.phase == Phase::INSIDE) {
         const double r2 = cfg_.inherit_radius_m * cfg_.inherit_radius_m;
         for (const auto& kv : tracks_) {
-          if (kv.first != p.id && (kv.second.phase == Phase::ENTERING || kv.second.phase == Phase::EXITING) && (t - kv.second.last_seen) > 1e-6 && (t - kv.second.last_seen) > 1e-6 && (t - kv.second.last_seen) > 1e-6 && (t - kv.second.last_seen) <= 1.5) {
+          if (kv.first != p.id && (kv.second.phase == Phase::ENTERING || kv.second.phase == Phase::EXITING) && (t - kv.second.last_seen) > 1e-6 && (t - kv.second.last_seen) <= 1.5) {
             const double dx = p.x - kv.second.last_x, dy = p.y - kv.second.last_y;
             if (dx * dx + dy * dy <= r2) { k.phase = kv.second.phase; break; }
           }
@@ -304,7 +310,7 @@ class StateMachine {
       }
     }
 
-    const bool standing = z >= k.baseline - cfg_.stand_margin_m;
+    const bool standing = z >= k.baseline - cfg_.stand_margin_m && z >= cfg_.stand_min_z_m;
     const bool low = (z <= k.baseline - cfg_.low_drop_m) || (z <= cfg_.abs_floor_z_m);
 
     if (k.safety == Safety::NORMAL) {
@@ -370,7 +376,9 @@ class StateMachine {
     const double dt = std::max(t - peak.first, 0.05);
     if (drop >= cfg_.fall_drop_m && drop / dt >= cfg_.fall_speed_mps &&
            z <= k.baseline - cfg_.fall_drop_m && z <= cfg_.fall_max_z_m) return true;
-    if (k.zhist_long.size() >= 2 && z <= cfg_.two_stage_max_z_m) {
+    const bool at_door = door_ == DoorState::OPEN && (k.phase == Phase::ENTERING || k.phase == Phase::EXITING);
+    const double two_stage_max = at_door ? cfg_.two_stage_door_max_z_m : cfg_.two_stage_max_z_m;
+    if (k.zhist_long.size() >= 2 && z <= two_stage_max) {
       auto pl = *std::max_element(k.zhist_long.begin(), k.zhist_long.end(), [](auto& a, auto& b) { return a.second < b.second; });
       if (pl.second - z >= cfg_.two_stage_drop_m && z <= k.baseline - cfg_.two_stage_drop_m) return true;
     }
@@ -417,6 +425,7 @@ class StateMachine {
   Config cfg_;
   std::map<int, Track> tracks_;
   std::deque<LostDanger> lost_dangers_;
+  DoorState door_ = DoorState::UNKNOWN;  // 이번 프레임 문 상태 (2단계 낙상 출입구 기준용)
   double open_since_ = -1, hold_since_ = -1, clear_since_ = -1;
   bool closing_ = false;
 };
