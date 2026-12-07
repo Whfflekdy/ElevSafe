@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +35,8 @@ namespace elevsafe
         std::string requestId, controlSession, backendSession;
         std::chrono::steady_clock::time_point expiresAt{};
     };
+
+    enum class DeviceDoorResult { Pending, Applied, Rejected };
 
     struct WebSocketStatistics
     {
@@ -74,6 +77,9 @@ namespace elevsafe
         // The door owner updates eligibility and applies at most one pending remote command.
         void updateRemoteDoor(bool active, std::string_view reason);
         bool applyRemoteDoor(const std::function<bool(const ManualDoorRequest&, bool)>& consume, bool motionFinished);
+        bool applyRemoteDeviceDoor(const std::function<DeviceDoorResult(const ManualDoorRequest&,
+            const std::shared_ptr<const std::atomic_bool>&)>& consume, bool motionFinished);
+        bool remoteDoorHasPriority();
         // Individual atomic counters, not a transactional multi-field snapshot.
         WebSocketStatistics statistics() const noexcept;
         std::uint16_t port() const noexcept;

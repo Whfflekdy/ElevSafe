@@ -1,5 +1,7 @@
 #pragma once
 
+#include "door_timing.h"
+
 #include <chrono>
 #include <optional>
 #include <string_view>
@@ -16,9 +18,9 @@ namespace elevsafe
         enum class State { Closed, Opening, Open, Closing, Unknown };
         enum class Command { Open, Hold, Close };
 
-        static constexpr auto openDuration = std::chrono::milliseconds(2680);
-        static constexpr auto closeDuration = std::chrono::milliseconds(2350);
-        static constexpr auto openHoldDuration = std::chrono::milliseconds(4000);
+        static constexpr auto openDuration = std::chrono::milliseconds(door_timing::openMs);
+        static constexpr auto closeDuration = std::chrono::milliseconds(door_timing::closeMs);
+        static constexpr auto openHoldDuration = std::chrono::milliseconds(door_timing::normalDwellMs);
         // Initial software state only; no B observation or hardware input is inferred.
         explicit DoorSimulation(State initial = State::Closed);
         // Returns false for an identical active request; its deadline is preserved.

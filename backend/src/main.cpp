@@ -1,3 +1,9 @@
+#include "door_timing.h"
+#include "hardware_bridge.h"
+#include "feedback_door.h"
+#include "exhibit_door_cycle.h"
+#include "exhibit_initial_sync.h"
+#include "virtual_transport.h"
 #include "elevsafe/backend_pipeline.h"
 #include "elevsafe/door_simulation.h"
 #include "elevsafe/emulator_door_arbitration.h"
@@ -73,10 +79,16 @@ namespace
                      "       [--ab-profile [--ab-profile-max-frames N] [--ab-profile-warmup N]]\n"
                      "       [--radar-reconnect [--radar-reconnect-eof] [--radar-idle-timeout-ms N]] (numeric radar IP only)\n"
                      "       [--emulator-door-sim] (Radar TCP, numeric IP, --signal-config --websocket, loopback WS)\n"
+                     "       [--model-feedback-virtual | --model-virtual | --model-serial COMn] (requires --emulator-door-sim; device diagnostics only)\n"
+                     "       [--exhibit-initial-sync] (explicit new Radar Emulator replay, requires Exhibit)\n"
                      "       [--emulator-auto-cycle] (requires --emulator-door-sim; one virtual arrival per process)\n"
                      "       [--websocket] [--ws-bind IP] [--ws-port PORT]\n"
-                     "       [--ws-remote-control] (loopback, software door mode, CONTROL_LOCAL_TOKEN)\n"
+                     "       [--model-feedback-demo-virtual | --model-feedback-serial COMn] (opt-in timed bench feedback)\n"
+                     "       [--model-exhibit-virtual | --model-exhibit-serial COMn] (two-button tabletop model)\n"
+                     "       [--ws-remote-control] (loopback, software door or opted-in model mode, CONTROL_LOCAL_TOKEN)\n"
                      "       [--ws-periodic-snapshot] (Radar TCP, --signal-config --websocket)\n"
+                     "       [--danger-display-stabilization] (Radar TCP, --signal-config --websocket)\n"
+                     "       [--lost-display] (Radar TCP, --signal-config --websocket)\n"
                      "       elevsafe_backend --ws-mock [--ws-bind IP] [--ws-port PORT] [--ws-duration SECONDS] [--ws-door-sim [--ws-door-scenario NAME]]\n"
                      "       --mock-websocket is an alias for --ws-mock\n";
     }
@@ -125,13 +137,16 @@ namespace
         }
     };
 
-    void logManualDoor(const elevsafe::ManualDoorRequest& request, const elevsafe::DoorSimulation& door,
+    template<typename Target>
+    void logManualDoor(const elevsafe::ManualDoorRequest& request, const Target& door,
         bool applied, std::size_t session)
     {
         using Door = elevsafe::DoorSimulation;
-        std::osyncstream(std::cerr) << "[door-sim] manual session=" << session
+        bool feedback = false;
+        if constexpr (requires { door.feedbackMode(); }) feedback = door.feedbackMode();
+        std::osyncstream(std::cerr) << (feedback ? "[model-feedback] manual session=" : "[door-sim] manual session=") << session
             << " client=" << request.clientId << " command=" << request.command
-            << " decision=" << (applied ? "applied" : "unchanged")
+            << " decision=" << (applied ? (feedback ? "queued" : "applied") : "unchanged")
             << " state=" << Door::name(door.state())
             << " mode=" << (door.mode() == Door::Mode::Auto ? "AUTO" : "MANUAL")
             << " source=" << (request.requestId.empty() ? "local" : "remote")
@@ -146,8 +161,8 @@ namespace
 
     // The applied motion/HOLD belongs to the door. The authenticated socket owns
     // permission to submit more requests. Only the door owner calls this function.
-    template <typename Apply>
-    bool serviceManualDoor(elevsafe::WebSocketServer& server, elevsafe::DoorSimulation& door,
+    template <typename Target, typename Apply>
+    bool serviceManualDoor(elevsafe::WebSocketServer& server, Target& door,
         std::size_t limit, std::size_t session, const Apply& apply)
     {
         using Door = elevsafe::DoorSimulation;
@@ -162,7 +177,7 @@ namespace
                 door.recordManualTakeover();
                 return true;
             }
-            return apply(command);
+            return apply(command, elevsafe::model::Source::Remote);
         }, door.mode() == Door::Mode::Auto);
         if (remote) logManualDoor(*remote, door, applied, session);
         bool consumed = remote.has_value();
@@ -171,7 +186,7 @@ namespace
             const auto request = server.popCommand();
             if (!request) break;
             consumed = true;
-            logManualDoor(*request, door, apply(manualCommand(request->command)), session);
+            logManualDoor(*request, door, apply(manualCommand(request->command), elevsafe::model::Source::Local), session);
         }
         return consumed;
     }
@@ -229,7 +244,7 @@ namespace
                         ? "DOOR_UNKNOWN" : "");
                 }
                 serviceManualDoor(server, simulation, std::numeric_limits<std::size_t>::max(), 0,
-                    [&](auto command) { return simulation.apply(command, now); });
+                    [&](auto command, auto) { return simulation.apply(command, now); });
                 if (scenario)
                 {
                     policy.accept(elevsafe::mockDoorScenarioInput(*scenario,
@@ -294,12 +309,16 @@ int main(int argc, char** argv)
     bool reconnectEnabled = false, reconnectEof = false;
     std::optional<std::chrono::milliseconds> radarIdleTimeout;
     bool emulatorDoorSim = false;
-    bool emulatorAutoCycle = false;
+    bool modelVirtual = false, modelFeedback = false, timedFeedback = false, exhibitDemo = false;
+    std::optional<std::string> modelPort;
+    bool emulatorAutoCycle = false, exhibitInitialSync = false;
     std::optional<std::size_t> benchmarkFrameLimit;
     bool abProfileEnabled = false, profileLimitSpecified = false, profileWarmupSpecified = false;
     std::size_t profileLimit = 10000, profileWarmup = 5;
     bool websocketEnabled = false;
     bool periodicSnapshot = false;
+    bool stabilizeDangerDisplay = false;
+    bool includeLost = false;
     bool remoteControl = false;
     bool mockMode = false;
     bool doorSim = false;
@@ -323,10 +342,31 @@ int main(int argc, char** argv)
             if (remoteControl) { std::cerr << "Duplicate --ws-remote-control\n"; return 2; }
             remoteControl = true; ++argument; continue;
         }
+        if (option == "--danger-display-stabilization")
+        {
+            if (stabilizeDangerDisplay) { std::cerr << "Duplicate --danger-display-stabilization\n"; return 2; }
+            stabilizeDangerDisplay = true;
+            ++argument;
+            continue;
+        }
+        if (option == "--lost-display")
+        {
+            if (includeLost) { std::cerr << "Duplicate --lost-display\n"; return 2; }
+            includeLost = true;
+            ++argument;
+            continue;
+        }
         if (option == "--ws-periodic-snapshot")
         {
             if (periodicSnapshot) { std::cerr << "Duplicate --ws-periodic-snapshot\n"; return 2; }
             periodicSnapshot = true;
+            ++argument;
+            continue;
+        }
+        if (option == "--exhibit-initial-sync")
+        {
+            if (exhibitInitialSync) { std::cerr << "Duplicate --exhibit-initial-sync\n"; return 2; }
+            exhibitInitialSync = true;
             ++argument;
             continue;
         }
@@ -336,6 +376,29 @@ int main(int argc, char** argv)
             emulatorAutoCycle = true;
             ++argument;
             continue;
+        }
+        if (option == "--model-virtual" || option == "--model-serial" || option == "--model-feedback-virtual" ||
+            option == "--model-feedback-demo-virtual" || option == "--model-feedback-serial" ||
+            option == "--model-exhibit-virtual" || option == "--model-exhibit-serial")
+        {
+            if (modelVirtual || modelPort || modelFeedback) { std::cerr << "Select one model target once\n"; return 2; }
+            if (option == "--model-virtual") modelVirtual = true;
+            else if (option == "--model-feedback-virtual") modelFeedback = true;
+            else if (option == "--model-feedback-demo-virtual") modelFeedback = timedFeedback = true;
+            else if (option == "--model-exhibit-virtual") modelFeedback = timedFeedback = exhibitDemo = true;
+            else
+            {
+#ifdef _WIN32
+                if (argument + 1 >= argc || !elevsafe::model::validComPort(argv[argument + 1]))
+                { std::cerr << option << " requires a COM port\n"; return 2; }
+                modelPort = argv[++argument];
+                if (option == "--model-feedback-serial") modelFeedback = timedFeedback = true;
+                if (option == "--model-exhibit-serial") modelFeedback = timedFeedback = exhibitDemo = true;
+#else
+                std::cerr << option << " requires Windows\n"; return 2;
+#endif
+            }
+            ++argument; continue;
         }
         if (option == "--emulator-door-sim")
         {
@@ -527,6 +590,28 @@ int main(int argc, char** argv)
         std::cerr << "--ws-periodic-snapshot requires Radar TCP, --signal-config and --websocket; incompatible with Mock and benchmark.\n";
         return 2;
     }
+    if (stabilizeDangerDisplay && (mockMode || benchmarkMode || !signalConfigPath || !websocketEnabled))
+    {
+        std::cerr << "--danger-display-stabilization requires Radar TCP, --signal-config and --websocket.\n";
+        return 2;
+    }
+    if (includeLost && (mockMode || benchmarkMode || !signalConfigPath || !websocketEnabled))
+    {
+        std::cerr << "--lost-display requires Radar TCP, --signal-config and --websocket; incompatible with Mock and benchmark.\n";
+        return 2;
+    }
+    if (exhibitInitialSync && (!exhibitDemo || !emulatorDoorSim || emulatorAutoCycle ||
+        (host != "127.0.0.1" && host != "::1")))
+    {
+        std::cerr << "--exhibit-initial-sync requires --emulator-door-sim, a loopback Radar source, an Exhibit device and no auto-cycle\n";
+        return 2;
+    }
+    if (timedFeedback && modelPort && emulatorAutoCycle)
+    { std::cerr << "Automatic cycles are disabled for timed Serial feedback pending device-state policy.\n"; return 2; }
+    if (modelFeedback && !timedFeedback && remoteControl)
+    { std::cerr << "--model-feedback-virtual does not support remote control\n"; return 2; }
+    if ((modelVirtual || modelPort || modelFeedback) && !emulatorDoorSim)
+    { std::cerr << "Model experiment requires --emulator-door-sim\n"; return 2; }
     if (emulatorAutoCycle && !emulatorDoorSim)
     {
         std::cerr << "--emulator-auto-cycle requires --emulator-door-sim\n";
@@ -650,7 +735,7 @@ int main(int argc, char** argv)
         {
             std::cerr << (mockMode ? "[ws] startup/runtime failed: " : "[ws] startup failed: ")
                       << error.what() << '\n';
-            if (mockMode || emulatorDoorSim || periodicSnapshot) return 1;
+            if (mockMode || emulatorDoorSim || periodicSnapshot || stabilizeDangerDisplay) return 1;
             std::cerr << "[ws] disabled for this run; continuing radar processing\n";
         }
         if (mockMode)
@@ -668,7 +753,9 @@ int main(int argc, char** argv)
                 : "[ws] transport only: no C result, no live snapshot generation or door control\n");
     }
 
-    if (emulatorDoorSim)
+    if (modelPort)
+        std::cerr << "[model] Serial experiment enabled. Dashboard shows the simulated reference door.\n";
+    else if (emulatorDoorSim)
         std::cerr << "[emulator-door-sim] SOFTWARE ONLY: virtual door starts CLOSED; manual requests precede C auto HOLD/CLOSE\n";
 
     // WebSocket survives Radar reconnect; B/C history belongs to each TCP session.
@@ -676,6 +763,42 @@ int main(int argc, char** argv)
     int result = 1;
     try
     {
+        namespace model = elevsafe::model;
+        std::unique_ptr<model::HardwareBridge> device;
+        if (timedFeedback)
+        {
+            using Mode = model::HardwareBridge::FeedbackMode;
+            if (modelPort)
+                device = std::make_unique<model::HardwareBridge>(model::serialTransport(*modelPort), exhibitDemo ? Mode::ExhibitSerial : Mode::TimedSerial, exhibitInitialSync);
+            else
+                device = std::make_unique<model::HardwareBridge>(std::make_unique<model::VirtualTransport>(
+                    model::Settings{.integratedDemo = true,
+                        .estimatedTravel = exhibitDemo ? elevsafe::door_timing::openMs : 900,
+                        .exhibitDemo = exhibitDemo,
+                        .estimatedCloseTravel = exhibitDemo ? elevsafe::door_timing::closeMs : 0,
+                        .syncOpenTravel = exhibitInitialSync ? elevsafe::door_timing::initialSyncOpenMs : 0,
+                        .syncCloseTravel = exhibitInitialSync ? elevsafe::door_timing::initialSyncCloseMs : 0}, true),
+                    exhibitDemo ? Mode::ExhibitVirtual : Mode::TimedVirtual, exhibitInitialSync);
+        }
+        else if (modelVirtual || modelFeedback)
+        {
+            device = std::make_unique<model::HardwareBridge>(std::make_unique<model::VirtualTransport>(), modelFeedback);
+            // Give the in-memory device a bounded startup window before the one-shot arrival.
+            if (!device->waitReady(std::chrono::milliseconds(500)))
+                std::cerr << "[model] initial device synchronization pending\n";
+        }
+        if (modelPort && !timedFeedback) device = std::make_unique<model::HardwareBridge>(model::serialTransport(*modelPort));
+        std::optional<model::FeedbackDoor> feedbackDoor;
+        if (modelFeedback) feedbackDoor.emplace(*device);
+        auto dispatch = [&](elevsafe::DoorSimulation::Command cmd, model::Source source)
+        {
+            using Command = elevsafe::DoorSimulation::Command;
+            if (!device || modelFeedback) return;
+            auto request = cmd == Command::Open ? model::Command::Open :
+                cmd == Command::Close ? model::Command::Close : model::Command::Hold;
+            if (!device->submit(request, source))
+                std::osyncstream(std::cerr) << "[model] submission rejected (unavailable or full): " << model::name(request) << '\n';
+        };
         RadarSignals signals(reconnectEnabled || emulatorDoorSim);
         elevsafe::RadarReconnectBudget retryBudget;
         // Accessed only by the Radar owner thread, including its synchronous callbacks.
@@ -715,13 +838,14 @@ int main(int argc, char** argv)
 
             std::unique_ptr<elevsafe::TrackingDemo> tracking;
             if (websocket && signal && !benchmarkMode)
-                tracking = std::make_unique<elevsafe::TrackingDemo>();
+                tracking = std::make_unique<elevsafe::TrackingDemo>(includeLost);
+            if (stabilizeDangerDisplay) tracking->enableDangerDisplayStabilization();
             std::unique_ptr<elevsafe::PeriodicRadarPublisher> periodic;
-            if (periodicSnapshot) periodic = std::make_unique<elevsafe::PeriodicRadarPublisher>(*websocket);
+            if (periodicSnapshot) periodic = std::make_unique<elevsafe::PeriodicRadarPublisher>(*websocket, includeLost);
             std::size_t snapshotsPublished = 0;
             // All simulation and Radar observation state belongs to the receive thread.
-            elevsafe::DoorSimulation virtualDoor;
-            elevsafe::EmulatorDoorArbitration doorArbitration(virtualDoor,
+            model::DoorTarget virtualDoor(feedbackDoor ? &*feedbackDoor : nullptr);
+            elevsafe::DoorArbitration doorArbitration(virtualDoor,
                 emulatorAutoCycle ? &arrivalPending : nullptr);
             using Door = elevsafe::DoorSimulation;
             std::optional<std::int64_t> radarTimestamp;
@@ -731,23 +855,173 @@ int main(int argc, char** argv)
             std::optional<Door::Command> pendingDoorCommand;
             bool lastSnapshotHadCommand = false;
             std::optional<Door::Clock::time_point> lastPublish;
-            auto lastPublishedState = virtualDoor.state();
+            auto lastPublishedState = virtualDoor.dashboardState();
             using DoorCommand = elevsafe::DoorCommand;
             auto lastCRequest = DoorCommand::NONE;
+            std::optional<elevsafe::DoorState> lastCInput;
+            std::uint64_t feedbackRevision = 0;
+            std::shared_ptr<const std::atomic_bool> deviceAuthorization;
+            std::optional<model::HardwareBridge::Ticket> remoteTicket;
+            model::ExhibitDoorCycle exhibitCycle;
+            const bool viewEstimator = exhibitInitialSync && sessionConfig &&
+                !elevsafe::sp::DoorStateConfig::fromConfig(*sessionConfig).motion_enabled;
+            model::ExhibitInitialSync initialSync(exhibitInitialSync && session == 1, viewEstimator);
+            const auto cancelInitialSync = [&]
+            {
+                if (!initialSync.pending()) return;
+                initialSync.cancel();
+                device->disarmInitialSync();
+                std::osyncstream(std::cerr) << "[initial-sync] cancelled\n";
+            };
+            bool syncDeviceReady = false;
+            const auto dashboardState = [&] { return virtualDoor.dashboardState(); };
             const auto serviceDoor = [&](Door::Time now)
             {
+                if (feedbackDoor)
+                {
+                    feedbackDoor->poll(now);
+                    if (initialSync.pending())
+                    {
+                        const bool ready = feedbackDoor->state() != Door::State::Unknown;
+                        if (feedbackDoor->deviceEpoch() || (syncDeviceReady && !ready)) cancelInitialSync();
+                        syncDeviceReady = ready;
+                    }
+                    doorArbitration.advanceMotion(now);
+                    if (feedbackRevision != feedbackDoor->revision())
+                    {
+                        feedbackRevision = feedbackDoor->revision();
+                        doorArbitration.resetObservations();
+                        exhibitCycle.reset();
+                        if (timedFeedback && remoteControl)
+                            websocket->updateRemoteDoor(false, "BACKEND_UNAVAILABLE");
+                    }
+                }
                 // The command window is closed until the first valid observation.
                 if (!radarTimestamp) return false;
+                const bool fresh = lastRadarObservationAt && now - *lastRadarObservationAt <= std::chrono::seconds(1);
                 if (remoteControl)
                 {
                     doorArbitration.advanceMotion(now);
-                    constexpr auto maximumObservationAge = std::chrono::seconds(1);
-                    const bool fresh = lastRadarObservationAt && now - *lastRadarObservationAt <= maximumObservationAge;
                     websocket->updateRemoteDoor(true, !fresh ? "RADAR_STALE" :
                         virtualDoor.state() == Door::State::Unknown ? "DOOR_UNKNOWN" : "");
                 }
+                if (timedFeedback)
+                {
+                    using Result = elevsafe::DeviceDoorResult;
+                    if (!fresh && initialSync.pending())
+                    {
+                        if (initialSync.moving()) device->requestInhibit();
+                        cancelInitialSync();
+                    }
+                    if (exhibitDemo && !fresh && feedbackDoor->activeCommand() == Door::Command::Close)
+                        device->requestInhibit();
+                    if (exhibitDemo && fresh && exhibitCycle.safetyHold() &&
+                        feedbackDoor->activeCommand() == Door::Command::Close &&
+                        feedbackDoor->applyExhibitAuto(Door::Command::Hold))
+                    {
+                        cancelInitialSync();
+                        exhibitCycle.applied(Door::Command::Hold);
+                    }
+                    bool consumed = remoteControl && websocket->applyRemoteDeviceDoor(
+                        [&](const auto& request, const auto& authorization) {
+                            if (deviceAuthorization != authorization)
+                            {
+                                deviceAuthorization = authorization;
+                                remoteTicket.reset();
+                                const auto command = manualCommand(request.command);
+                                if (exhibitDemo && (!fresh || (command == Door::Command::Close &&
+                                    (exhibitCycle.safetyHold() || !doorArbitration.closeObservationReady(now)))))
+                                    return Result::Rejected;
+                                if (!feedbackDoor->applyRemote(command, {authorization, request.expiresAt}))
+                                    return Result::Rejected;
+                                cancelInitialSync();
+                                doorArbitration.manualTakeover();
+                                remoteTicket = feedbackDoor->ticket();
+                            }
+                            if (!remoteTicket) return Result::Rejected;
+                            if (feedbackDoor->applied(*remoteTicket))
+                            {
+                                if (exhibitDemo) exhibitCycle.remoteApplied(manualCommand(request.command));
+                                return Result::Applied;
+                            }
+                            return feedbackDoor->ticket() == remoteTicket ? Result::Pending : Result::Rejected;
+                        }, virtualDoor.mode() == Door::Mode::Auto);
+                    const auto buttons = feedbackDoor->takeButtons();
+                    const bool localAllowed = fresh && !websocket->remoteDoorHasPriority();
+                    if (exhibitDemo && !localAllowed) exhibitCycle.discardPhysical();
+                    for (const auto button : buttons)
+                    {
+                        if (exhibitDemo)
+                        {
+                            if (!localAllowed) continue;
+                            const auto request = exhibitCycle.button(button);
+                            if (!request || (*request == Door::Command::Close &&
+                                !doorArbitration.closeObservationReady(now))) continue;
+                            const bool queued = doorArbitration.applyManual(*request, now);
+                            consumed |= queued;
+                            if (queued)
+                            {
+                                cancelInitialSync();
+                                exhibitCycle.physicalApplied(*request);
+                            }
+                            continue;
+                        }
+                        const auto command = button == model::Command::Open ? Door::Command::Open : Door::Command::Close;
+                        const bool queued = localAllowed && doorArbitration.applyManual(command, now);
+                        consumed |= queued;
+                        std::osyncstream(std::cerr) << "[model-feedback] button=" << Door::name(command)
+                            << " queued=" << queued << " session=" << session << '\n';
+                    }
+                    for (std::size_t i = 0; i < wsConfig.maxCommands; ++i)
+                    {
+                        const auto request = websocket->popCommand();
+                        if (!request) break;
+                        const auto command = manualCommand(request->command);
+                        const bool accepted = localAllowed && (!exhibitDemo ||
+                            (!exhibitCycle.blocksBackendCommand(command) &&
+                             (command != Door::Command::Close || doorArbitration.closeObservationReady(now)))) &&
+                            doorArbitration.applyManual(command, now);
+                        consumed |= accepted;
+                        if (exhibitDemo && accepted)
+                        {
+                            cancelInitialSync();
+                            exhibitCycle.backendApplied(command);
+                        }
+                    }
+                    if (initialSync.pending() && !consumed && localAllowed)
+                    {
+                        const auto ticket = initialSync.ticket();
+                        const auto state = feedbackDoor->state();
+                        const auto request = initialSync.next(state, fresh,
+                            doorArbitration.closeObservationReady(now) && !exhibitCycle.blocks(Door::Command::Close),
+                            true, feedbackDoor->applied(ticket), ticket && feedbackDoor->estimated(ticket));
+                        if (request && feedbackDoor->applyInitialSync(request->command, request->fast))
+                        {
+                            initialSync.submitted(*request, *feedbackDoor->ticket());
+                            std::osyncstream(std::cerr) << "[initial-sync] submitted command="
+                                << Door::name(request->command) << " fast=" << request->fast << '\n';
+                        }
+                        if (initialSync.phase() == model::ExhibitInitialSync::Phase::Complete)
+                        {
+                            device->disarmInitialSync();
+                            exhibitCycle.applied(state == Door::State::Open ? Door::Command::Open : Door::Command::Close);
+                            std::osyncstream(std::cerr) << "[initial-sync] complete endpoint="
+                                << (state == Door::State::Open ? "OPEN" : "CLOSED") << '\n';
+                        }
+                    }
+                    if (exhibitDemo && !initialSync.pending() && !consumed &&
+                        exhibitCycle.closeDue(now, fresh && virtualDoor.state() == Door::State::Open,
+                            doorArbitration.closeObservationReady(now)) &&
+                        feedbackDoor->applyExhibitAuto(Door::Command::Close))
+                        exhibitCycle.applied(Door::Command::Close);
+                    return consumed || websocket->remoteDoorHasPriority();
+                }
                 const bool manualConsumed = serviceManualDoor(*websocket, virtualDoor,
-                    wsConfig.maxCommands, session, [&](auto command) { return doorArbitration.applyManual(command, now); });
+                    wsConfig.maxCommands, session, [&](auto command, auto source) {
+                        if (!doorArbitration.applyManual(command, now)) return false;
+                        dispatch(command, source);
+                        return true;
+                    });
                 const auto before = virtualDoor.state();
                 doorArbitration.advanceMotion(now);
                 if (virtualDoor.state() != before)
@@ -764,25 +1038,26 @@ int main(int argc, char** argv)
                 const auto applied = virtualDoor.takeAppliedCommand();
                 if (periodic)
                 {
-                    if (applied || lastPublishedState != virtualDoor.state())
+                    if (applied || lastPublishedState != dashboardState())
                     {
-                        periodic->updateDoor(Door::name(virtualDoor.state()),
+                        periodic->updateDoor(Door::name(dashboardState()),
                             applied ? std::optional{Door::name(*applied)} : std::nullopt);
-                        lastPublishedState = virtualDoor.state();
+                        lastPublishedState = dashboardState();
                     }
                     return;
                 }
                 if (applied) pendingDoorCommand = applied;
                 if (lastPublish && now - *lastPublish < elevsafe::TrackingDemo::publishPeriod) return;
                 if (lastPublish && !newRadarObservation && !pendingDoorCommand && !lastSnapshotHadCommand
-                    && lastPublishedState == virtualDoor.state()) return;
+                    && lastPublishedState == dashboardState()) return;
                 const auto snapshot = elevsafe::trackingSnapshot(*radarTimestamp, radarTracks,
-                    std::chrono::system_clock::now(), Door::name(virtualDoor.state()),
-                    pendingDoorCommand ? std::optional{Door::name(*pendingDoorCommand)} : std::nullopt);
+                    std::chrono::system_clock::now(), Door::name(dashboardState()),
+                    pendingDoorCommand ? std::optional{Door::name(*pendingDoorCommand)} : std::nullopt,
+                    includeLost);
                 if (!websocket->publishSnapshot(snapshot)) throw std::runtime_error("emulator door snapshot publish failed");
                 ++snapshotsPublished;
                 lastPublish = now;
-                lastPublishedState = virtualDoor.state();
+                lastPublishedState = dashboardState();
                 lastSnapshotHadCommand = pendingDoorCommand.has_value();
                 pendingDoorCommand.reset();
                 newRadarObservation = false;
@@ -792,9 +1067,19 @@ int main(int argc, char** argv)
             std::optional<elevsafe::sp::DoorState> lastDoorState;
             client.setFrameCallback([&pipeline, &client, &signal, &abProfile, benchmarkMode, quietFrames,
                 &summaryPrinted, &lastRadarObservationAt, reconnectEnabled, &firstTimestamp, &lastDoorState, &tracking, &websocket, &snapshotsPublished, &periodic,
-                emulatorDoorSim, &radarTimestamp, &radarTracks, &newRadarObservation, &serviceDoor, &doorArbitration, &virtualDoor, session, &lastCRequest](const elevsafe::RadarFrame& frame)
+                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor, exhibitInitialSync, viewEstimator, &device, &retryBudget, session, &lastCRequest, &lastCInput](const elevsafe::RadarFrame& frame)
             {
-                if (!benchmarkMode && !firstTimestamp) firstTimestamp = frame.timestampUs;
+                if (!benchmarkMode && !firstTimestamp)
+                {
+                    firstTimestamp = frame.timestampUs;
+                    if (exhibitInitialSync && session > 1 && device->takeReplayDeclaration())
+                    {
+                        initialSync = model::ExhibitInitialSync(true, viewEstimator);
+                        // A locally confirmed replay is a new recovery epoch. Plain reconnects never reset it.
+                        retryBudget = {};
+                        std::osyncstream(std::cerr) << "[initial-sync] armed for replay session=" << session << '\n';
+                    }
+                }
                 using Profile = elevsafe::AbProfile;
                 std::optional<Profile::FrameScope> profiled;
                 if (abProfile)
@@ -803,16 +1088,14 @@ int main(int argc, char** argv)
                 const auto pipelineStart = profiled ? Profile::Clock::now() : Profile::Clock::time_point{};
                 pipeline.onFrame(frame);
                 pipeline.drain([&signal, &profiled, quietFrames, reconnectEnabled, &lastDoorState, &tracking, &websocket, &snapshotsPublished, &periodic,
-                emulatorDoorSim, &radarTimestamp, &radarTracks, &newRadarObservation, &serviceDoor, &doorArbitration, &virtualDoor,
-                receivedAt, session, &lastCRequest, &lastRadarObservationAt](const elevsafe::RadarFrame& pendingFrame)
+                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor,
+                receivedAt, session, &lastCRequest, &lastRadarObservationAt, &lastCInput](const elevsafe::RadarFrame& pendingFrame)
                 {
                     if (signal)
                     {
                         try
                         {
-                            const bool manualConsumed = emulatorDoorSim && serviceDoor(Door::Clock::now());
-                            const auto cDoorState = emulatorDoorSim
-                                ? doorArbitration.trackingDoorState() : elevsafe::DoorState::UNKNOWN;
+                            const bool manualConsumed = emulatorDoorSim && !exhibitDemo && serviceDoor(Door::Clock::now());
                             const auto adapterStart = profiled ? Profile::Clock::now() : Profile::Clock::time_point{};
                             const auto input = elevsafe::toSignalFrame(pendingFrame);
                             if (profiled) profiled->sample.adapter = Profile::Clock::now() - adapterStart;
@@ -829,29 +1112,57 @@ int main(int argc, char** argv)
                             }
                             if (emulatorDoorSim)
                             {
+                                // Timed estimates stay in the device path. C uses this frame's B estimate.
+                                const auto cDoorState = timedFeedback
+                                    ? elevsafe::toTrackingDoorState(result.estimated_door_state)
+                                    : doorArbitration.trackingDoorState();
+                                if (modelFeedback && lastCInput != cDoorState)
+                                {
+                                    lastCInput = cDoorState;
+                                    std::osyncstream(std::cerr) << "[model-feedback] C-input session=" << session
+                                        << " state=" << (cDoorState == elevsafe::DoorState::OPEN ? "OPEN" :
+                                                        cDoorState == elevsafe::DoorState::CLOSED ? "CLOSED" : "UNKNOWN") << '\n';
+                                }
+                                const auto decisionAt = Door::Clock::now();
+                                if (exhibitDemo && !doorArbitration.observeFrame(result.timestamp_us, receivedAt, decisionAt))
+                                    return;
                                 auto observation = tracking->observe(result, cDoorState);
                                 const auto request = observation.door_command;
                                 if (request != lastCRequest && request != DoorCommand::NONE)
                                     std::osyncstream(std::cerr) << "[door-sim] C-request session=" << session << " command="
                                         << (request == DoorCommand::HOLD ? "HOLD" : request == DoorCommand::CLOSE ? "CLOSE" : "OPEN") << '\n';
                                 lastCRequest = request;
-                                if (doorArbitration.applyFrame(request, result.timestamp_us,
+                                const bool firstObservation = !radarTimestamp;
+                                if (exhibitDemo)
+                                {
+                                    initialSync.observe(result.estimated_door_state);
+                                    exhibitCycle.observeSafety(request == DoorCommand::HOLD,
+                                        request == DoorCommand::CLOSE && doorArbitration.closeObservationReady(decisionAt));
+                                    radarTimestamp = result.timestamp_us;
+                                    lastRadarObservationAt = receivedAt;
+                                    serviceDoor(Door::Clock::now());
+                                }
+                                else if (doorArbitration.applyFrame(request, result.timestamp_us,
                                     receivedAt, Door::Clock::now(), manualConsumed, cDoorState))
                                 {
                                     if (const auto applied = virtualDoor.activeCommand())
-                                        std::osyncstream(std::cerr) << "[door-sim] auto-applied session=" << session
+                                    {
+                                        dispatch(*applied, model::Source::Auto);
+                                        std::osyncstream(std::cerr) << (modelFeedback ? "[model-feedback] auto-approved session=" : "[door-sim] auto-applied session=") << session
                                             << " source=" << (request == DoorCommand::NONE ? "normal-cycle" : "C")
                                             << " command=" << Door::name(*applied) << '\n';
+                                    }
                                 }
+                                auto displayTracks = tracking->displayTracks(result.timestamp_us,
+                                    std::move(observation.tracks));
                                 if (periodic)
                                 {
                                     const auto applied = virtualDoor.takeAppliedCommand();
-                                    periodic->observe(result.timestamp_us, std::move(observation.tracks),
-                                        Door::name(virtualDoor.state()),
+                                    periodic->observe(result.timestamp_us, std::move(displayTracks),
+                                        Door::name(virtualDoor.dashboardState()),
                                         applied ? std::optional{Door::name(*applied)} : std::nullopt);
                                 }
-                                else radarTracks = std::move(observation.tracks);
-                                const bool firstObservation = !radarTimestamp;
+                                else radarTracks = std::move(displayTracks);
                                 radarTimestamp = result.timestamp_us;
                                 lastRadarObservationAt = receivedAt;
                                 newRadarObservation = true;
@@ -860,7 +1171,8 @@ int main(int argc, char** argv)
                             else if (periodic)
                             {
                                 auto observation = tracking->observe(result);
-                                periodic->observe(result.timestamp_us, std::move(observation.tracks),
+                                periodic->observe(result.timestamp_us,
+                                    tracking->displayTracks(result.timestamp_us, std::move(observation.tracks)),
                                     elevsafe::sp::doorStateToString(result.estimated_door_state));
                             }
                             else if (tracking)
@@ -875,12 +1187,13 @@ int main(int argc, char** argv)
                                 }
                             }
                             if (!quietFrames)
-                                std::cout << "signal frame_id=" << result.frame_id
+                                std::osyncstream(std::cout) << "signal frame_id=" << result.frame_id
                                           << " timestamp_us=" << result.timestamp_us
                                           << " inputPoints=" << input.points.size()
                                           << " clusters=" << result.clusters.size()
                                           << " estimated_door_state="
                                           << elevsafe::sp::doorStateToString(result.estimated_door_state) << '\n';
+                            if (periodic && !quietFrames) std::cout.flush();
                         }
                         catch (const std::bad_alloc&)
                         {
@@ -900,7 +1213,7 @@ int main(int argc, char** argv)
                     if (quietFrames)
                         return;
 
-                    std::cout << "frameCount=" << pendingFrame.frameCount
+                    std::osyncstream(std::cout) << "frameCount=" << pendingFrame.frameCount
                               << " timestampUs=" << pendingFrame.timestampUs
                               << " pointCount=" << pendingFrame.points.size();
 
@@ -933,6 +1246,17 @@ int main(int argc, char** argv)
             elevsafe::RetinaClient::RunDiagnostics profileDiagnostics;
             bool runReturned = false;
             std::exception_ptr receiveFailure, publisherFailure;
+            bool feedbackEnded = false;
+            const auto finishFeedback = [&](bool allowReplay)
+            {
+                if (feedbackEnded || !feedbackDoor || (timedFeedback && !radarTimestamp)) return;
+                feedbackEnded = true;
+                const bool prepareReplay = allowReplay && exhibitInitialSync && reconnectEnabled &&
+                    feedbackDoor->state() == Door::State::Closed && !feedbackDoor->ticket() &&
+                    !exhibitCycle.safetyHold() && !websocket->remoteDoorHasPriority();
+                if (feedbackDoor->endRadar(prepareReplay))
+                    std::osyncstream(std::cerr) << "[initial-sync] waiting for CLOSED declaration between replays\n";
+            };
             const auto tick = [&]
             {
                 if (periodic) periodic->checkFailure();
@@ -951,8 +1275,10 @@ int main(int argc, char** argv)
                     if (reconnectEnabled) control.connectNotAfter = retryBudget.deadline();
                     control.receiveIdleTimeout = radarIdleTimeout;
                     if (periodic || emulatorDoorSim) control.onReceiveTick = tick;
-                    if (periodic || remoteControl) control.onReceiveEnd = [&]
+                    if (periodic || remoteControl || timedFeedback) control.onReceiveEnd = [&]
                     {
+                        cancelInitialSync();
+                        if (timedFeedback) finishFeedback(!radarStop.load(std::memory_order_relaxed));
                         if (remoteControl) websocket->updateRemoteDoor(false, "BACKEND_UNAVAILABLE");
                         if (periodic) sealPublisher();
                     };
@@ -997,6 +1323,9 @@ int main(int argc, char** argv)
                 if (remoteControl) websocket->updateRemoteDoor(false, "BACKEND_UNAVAILABLE");
                 websocket->setManualCommandsEnabled(false);
             }
+            cancelInitialSync();
+            if (feedbackDoor && (!timedFeedback || radarTimestamp)) finishFeedback(false);
+            else if (device && firstTimestamp) device->invalidate();
             if (publisherFailure) reportFailure("[ws-periodic] publish failed: ", publisherFailure);
             if (receiveFailure && receiveFailure != publisherFailure)
             {
@@ -1005,7 +1334,7 @@ int main(int argc, char** argv)
             }
 
             if (tracking)
-                std::cerr << "[tracking-demo] session=" << session << " frames=" << tracking->processedFrames()
+                std::osyncstream(std::cerr) << "[tracking-demo] session=" << session << " frames=" << tracking->processedFrames()
                           << " snapshots=" << snapshotsPublished << " exit=" << result << '\n';
             if (benchmarkMode && !summaryPrinted)
                 printProcessingSummary(client.processingSummary());
