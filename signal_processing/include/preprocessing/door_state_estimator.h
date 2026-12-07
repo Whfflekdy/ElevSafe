@@ -14,6 +14,7 @@
 #pragma once
 
 #include <deque>
+#include <vector>
 #include <cstddef>
 #include <utility>
 
@@ -41,6 +42,9 @@ struct DoorStateConfig {
     bool motion_initial_ok = true;    // initial 값이 위 세 가지 중 하나인지
     float motion_reverse_speed = 0.10f; // 움직이는 도중 평균 속도가 이 이상으로 반대 방향이면 방향이 바뀐 것으로 봄 [m/s]
                                         // 닫힘 끝의 약한 튕김(평균 0.07 이하)은 무시 (1차 S0-3)
+    float motion_max_flip = 0.0f;     // door_state.motion.max_flip (0 이면 끔). 움직임이 끝났을 때 프레임마다 다수 방향
+                                      // (도플러 부호)이 바뀐 비율이 이 이상이면 문이 아니라 막대·팔로 보고 움직임 전 상태로 되돌림.
+                                      // 문짝은 한 방향으로 움직임: 3~6차 진짜 문 143구간 최대 0.19, 5차 막대·팔 10구간 중 4개 0.38 이상 (12/4)
 
     // --- (2-1) 사람 통과로 열림 바로잡기 (12/2) ---
     //   닫힌 문에서는 캐빈 사람의 거울상(유령)이 문 너머에 보임: 문짝 면(mirror_y) 기준 대칭 위치.
@@ -88,6 +92,8 @@ public:
     float average() const { return average_; }                // 최근 window 프레임 평균 (문 너머)
     std::size_t motionCount() const { return motion_sum_; }   // 최근 window 프레임의 문짝 움직임 점 합
     bool moving() const { return moving_; }                   // 문이 움직이는 중인지
+    // 0 이 아닌 방향들 사이에서 방향이 바뀐 비율 (막대·팔 거르기, 테스트에서도 씀)
+    static float flipRatio(const std::vector<int>& signs);
 
 private:
     DoorState updateView(std::size_t n);   // (1) 문 너머 보기로 view_state_ 갱신
@@ -103,12 +109,15 @@ private:
     float average_ = 0.0f;
 
     // (2) 문짝 움직임
-    std::deque<std::pair<std::size_t, float>> motion_;  // 프레임마다 (점 수, 도플러 합)
+    struct MotionFrame { std::size_t count; float dsum; int sign; };   // sign: 점 3개 이상일 때 다수 방향 (+1/−1), 아니면 0
+    std::deque<MotionFrame> motion_;  // 최근 window 프레임
     std::size_t motion_sum_ = 0;
     bool moving_ = false;        // 지금 문이 움직이는 중
     bool motion_seen_ = false;   // 한 번이라도 움직임을 봤는지 (본 뒤로는 (1)을 안 씀)
     double event_dsum_ = 0.0;    // 이번 움직임 동안 쌓인 도플러 합 (부호로 열림/닫힘).
                                  // 도중에 반대 방향 강한 움직임이 오면 그때부터 새로 쌓음 (닫히다가 다시 열림) // A 리뷰 반영
+    DoorState event_prev_ = DoorState::UNKNOWN;  // 이번 움직임 시작 전 상태 (막대·팔이면 여기로 되돌림)
+    std::vector<int> event_signs_;               // 이번 움직임 (시작 window 포함) 프레임별 다수 방향
 };
 
 }  // namespace elevsafe::sp
