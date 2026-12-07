@@ -7,10 +7,12 @@
 namespace elevsafe
 {
     void RadarSnapshotSchedule::observe(std::int64_t timestampUs, std::vector<TrackOutput> tracks,
-        std::string_view doorState, std::optional<std::string_view> applied, Time now)
+        std::string_view doorState, std::optional<std::string_view> applied, Time now,
+        std::optional<sp::DoorState> measuredDoorState)
     {
         timestampUs_ = timestampUs;
         tracks_ = std::move(tracks);
+        measuredDoorState_ = measuredDoorState;
         updateDoor(doorState, applied);
         if (!due_) due_ = now;
     }
@@ -25,7 +27,7 @@ namespace elevsafe
     {
         if (!due_ || now < *due_) return std::nullopt;
         auto text = trackingSnapshot(timestampUs_, tracks_, publishedAt, doorState_,
-            applied_ ? std::optional<std::string_view>(*applied_) : std::nullopt, includeLost_);
+            applied_ ? std::optional<std::string_view>(*applied_) : std::nullopt, includeLost_, measuredDoorState_);
         applied_.reset();
         due_ = now + TrackingDemo::publishPeriod;
         return text;
@@ -36,6 +38,7 @@ namespace elevsafe
         due_.reset();
         applied_.reset();
         tracks_.clear();
+        measuredDoorState_.reset();
     }
 
     PeriodicRadarPublisher::PeriodicRadarPublisher(WebSocketServer& server, bool includeLost)
@@ -47,13 +50,14 @@ namespace elevsafe
     }
 
     void PeriodicRadarPublisher::observe(std::int64_t timestampUs, std::vector<TrackOutput> tracks,
-        std::string_view doorState, std::optional<std::string_view> applied)
+        std::string_view doorState, std::optional<std::string_view> applied,
+        std::optional<sp::DoorState> measuredDoorState)
     {
         std::lock_guard lock(mutex_);
         if (failure_) std::rethrow_exception(failure_);
         if (stopping_) return;
         const bool first = !schedule_.due();
-        schedule_.observe(timestampUs, std::move(tracks), doorState, applied, RadarSnapshotSchedule::Clock::now());
+        schedule_.observe(timestampUs, std::move(tracks), doorState, applied, RadarSnapshotSchedule::Clock::now(), measuredDoorState);
         if (first) changed_.notify_one();
     }
 

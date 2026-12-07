@@ -20,6 +20,10 @@ namespace elevsafe
                     return true;
             return false;
         }
+        bool isDoorState(const Json& value)
+        {
+            return oneOf(value, {"OPEN", "CLOSED", "OPENING", "CLOSING", "UNKNOWN"});
+        }
     }
 
     bool isDisplayAlpha(double value)
@@ -30,12 +34,13 @@ namespace elevsafe
     bool isSnapshot(std::string_view text)
     {
         const auto json = Json::parse(text, nullptr, false);
-        if (!json.is_object() || json.size() != 5
+        if (!json.is_object() || json.size() != (json.contains("measured_door_state") ? 6u : 5u)
             || !json.contains("timestamp") || !json["timestamp"].is_string()
             || !json.contains("timestamp_us")
             || !(json["timestamp_us"].is_number_unsigned()
                 || (json["timestamp_us"].is_number_integer() && json["timestamp_us"].get<std::int64_t>() >= 0))
-            || !json.contains("door_state") || !oneOf(json["door_state"], {"OPEN", "CLOSED", "OPENING", "CLOSING", "UNKNOWN"})
+            || !json.contains("door_state") || !isDoorState(json["door_state"])
+            || (json.contains("measured_door_state") && !isDoorState(json["measured_door_state"]))
             || !json.contains("door_command")
             || !(json["door_command"].is_null() || oneOf(json["door_command"], {"OPEN", "HOLD", "CLOSE"}))
             || !json.contains("passengers") || !json["passengers"].is_array())

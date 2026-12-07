@@ -94,6 +94,26 @@ int main()
             invalid["door_state"] = state;
             expect(!elevsafe::isSnapshot(invalid.dump()), "invalid door state accepted");
         }
+        auto v8 = json;
+        for (const auto* state : {"OPEN", "CLOSED", "OPENING", "CLOSING", "UNKNOWN"})
+        {
+            v8["measured_door_state"] = state;
+            expect(elevsafe::isSnapshot(v8.dump()), "valid measured door state rejected");
+        }
+        for (const auto& value : Json::array({nullptr, 0, true, Json::array(), Json::object(), "AUTO", "closed"}))
+        {
+            v8["measured_door_state"] = value;
+            expect(!elevsafe::isSnapshot(v8.dump()), "invalid measured door state accepted");
+        }
+        v8["measured_door_state"] = "CLOSED";
+        for (const auto* key : {"timestamp", "timestamp_us", "door_state", "door_command", "passengers"})
+        {
+            invalid = v8;
+            invalid.erase(key);
+            expect(!elevsafe::isSnapshot(invalid.dump()), "v8 accepted a missing required field");
+        }
+        v8["extra"] = true;
+        expect(!elevsafe::isSnapshot(v8.dump()), "v8 accepted an unknown field");
         expect(!elevsafe::isSnapshot("{\"timestamp\":1e9999}"), "overflowing JSON number accepted");
         expect(elevsafe::isNullDoorRequest("{\"door_command\":null}"), "valid null rejected");
         for (const auto* text : {"null", "{}", "[]", "{", "{\"door_command\":false}",

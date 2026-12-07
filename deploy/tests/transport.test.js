@@ -163,7 +163,7 @@ async function startRelay(t, options = {}) {
   return { relay, key, viewerUrl: base + '/radar', ingestUrl: base + '/ingest?key=' + key, base };
 }
 
-test('configuration and payload validation preserve v7 bytes', () => {
+test('configuration and payload validation preserve v7 and v8 bytes', () => {
   assert.throws(() => createBridge({ remoteUrl: 'http://invalid' }));
   assert.throws(() => createBridge({ remoteUrl: undefined }));
   assert.throws(() => createBridge({ remoteUrl: 'ws://127.0.0.1', localUrl: 'ws://user:pass@localhost' }));
@@ -171,6 +171,20 @@ test('configuration and payload validation preserve v7 bytes', () => {
   assert.throws(() => createRelay({ key: '', port: 0 }));
   const text = snapshot(9007199254740991).replace('9007199254740991', '9007199254740993');
   assert.equal(snapshotText(Buffer.from(text), false, 65536), text);
+  for (const state of ['UNKNOWN', 'OPEN', 'CLOSED', 'OPENING', 'CLOSING']) {
+    const v8 = text.replace('{', `{ "measured_door_state": ${JSON.stringify(state)}, `);
+    assert.equal(snapshotText(Buffer.from(v8), false, 65536), v8);
+  }
+  for (const state of [null, 0, true, [], {}, 'AUTO', 'closed']) {
+    const v8 = { ...JSON.parse(snapshot()), measured_door_state: state };
+    assert.throws(() => snapshotText(Buffer.from(JSON.stringify(v8)), false, 65536));
+  }
+  for (const field of ['timestamp', 'timestamp_us', 'door_state', 'door_command', 'passengers', 'extra']) {
+    const v8 = { ...JSON.parse(snapshot()), measured_door_state: 'CLOSED' };
+    if (field === 'extra') v8.extra = true;
+    else delete v8[field];
+    assert.throws(() => snapshotText(Buffer.from(JSON.stringify(v8)), false, 65536));
+  }
   const withLost = fields => {
     const value = JSON.parse(snapshot());
     value.passengers.push({ ...value.passengers[0], id: 2, ...fields });
@@ -322,11 +336,15 @@ test('Fake Backend -> Bridge -> Relay, restart recovery and shutdown timers', { 
   await until(() => viewer.messages.length === 1, 'cached legacy snapshot');
   const payload = JSON.parse(snapshot(75));
   Object.assign(payload.passengers[0], { lost: true, display_alpha: 0.58 });
-  const displayed = JSON.stringify(payload, null, 2);
+  const displayed = JSON.stringify({ ...payload, measured_door_state: 'CLOSED' }, null, 2)
+    .replace('"timestamp_us": 75', '"timestamp_us": 9007199254740993');
   for (const c of fake.clients) c.send(displayed);
   await until(() => v.messages.length === 2 && viewer.messages.length === 2, 'end-to-end LOST');
   assert.equal(v.messages[1], displayed);
   assert.equal(viewer.messages[1], displayed);
+  for (const c of fake.clients) c.send(displayed.replace('"measured_door_state": "CLOSED"', '"measured_door_state": null'));
+  await until(() => bridge.stats.invalid === 1, 'Bridge rejected invalid measured state');
+  assert.equal(v.messages.length, 2);
   v.send('{"door_command":"CLOSE"}');
   await until(() => relay.stats.ignoredCommands === 1, 'ignored command'); assert.equal(fakeCommands, 0);
   await relay.stop();
@@ -872,7 +890,12 @@ if (process.env.ELEVSAFE_TEST_BACKEND) {
       const applied = await expectControl(viewer, m => m.door_state === motion &&
         m.door_command === command, 'hardware output event for ' + command);
       await expectControl(direct, m => m.door_command === command, 'local output event for ' + command);
-      assert.deepEqual(Object.keys(applied).sort(), ['door_command', 'door_state', 'passengers', 'timestamp', 'timestamp_us']);
+      const keys = ['door_command', 'door_state', 'passengers', 'timestamp', 'timestamp_us'];
+      if (exhibit) {
+        keys.push('measured_door_state');
+        assert.ok(['UNKNOWN', 'OPEN', 'CLOSED', 'OPENING', 'CLOSING'].includes(applied.measured_door_state));
+      }
+      assert.deepEqual(Object.keys(applied).sort(), keys.sort());
       ++estimated;
       await until(() => (backend.output().match(/TARGET_ESTIMATED/g) || []).length >= estimated,
         'device estimated completion of ' + command, 5000);
@@ -969,7 +992,8 @@ if (process.env.ELEVSAFE_TEST_BACKEND) {
       peer.write(packet);
     }, 55);
     registerCleanup(t, 'initial-sync-feed', () => clearInterval(timer));
-    await expectControl(viewer, m => m.door_state === 'CLOSED' && !m.door_command, 'initial hardware reference');
+    await expectControl(viewer, m => m.door_state === 'CLOSED' && !m.door_command &&
+      m.measured_door_state === 'OPEN', 'non-periodic snapshot distinguishes B and the hardware reference');
     if (relay) await ready(relay);
     await delay(420);
     assert.doesNotMatch(backend.output(), /\[initial-sync\] submitted/, 'configuration seed did not actuate');
