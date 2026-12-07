@@ -530,6 +530,32 @@ v7 송신은 `timestamp`, `timestamp_us`, `door_command`, `door_state`, `passeng
 승객은 `id`, 유한한 숫자 `x/y`(m), `state`, `safety_state`, 선택적 `label`을 사용합니다.
 `state`는 OUTSIDE/ENTERING/INSIDE/EXITING, `safety_state`는 null/FALL/IMMOBILE입니다.
 door_state는 v7의 OPEN/CLOSED/OPENING/CLOSING/UNKNOWN을 허용하며 door_command는 null/OPEN/HOLD/CLOSE입니다.
+
+#### A–D WebSocket JSON v8 — 레이더 문 상태
+
+`--model-exhibit-virtual` 또는 `--model-exhibit-serial`을 사용하면 v7의 필수 필드 5개에
+선택 문자열 `measured_door_state`를 추가합니다. 일반 레이더, Mock 및 기존 벤치 모드는
+v7 형식을 유지합니다. 필드가 없으면 기존 화면 동작을 유지합니다.
+
+- `door_state`는 Exhibit에서 모형 문 상태를 나타냅니다. 기본 레이더 모드에서는 B 추정값을 사용합니다.
+- `measured_door_state`는 해당 `timestamp_us` Radar 프레임에서 B가 추정한 상태입니다. 허용값은
+  `UNKNOWN`, `OPEN`, `CLOSED`, `OPENING`, `CLOSING`입니다. `UNKNOWN`은 프레임을 처리했으나
+  상태를 확정하지 못한 경우입니다. 이 값은 실물 모형의 물리 위치 센서 데이터가 아닙니다.
+- Radar가 정체되면 두 필드 `timestamp_us`와 `measured_door_state`가 함께 유지됩니다.
+  모형 상태만 갱신되거나 발행 시각 `timestamp`가 바뀌어도 새 Radar 관측을 뜻하지 않습니다.
+  새 세션은 이전 B 값을 전달하지 않으며, 전환 공백에는 기존 Radar 신선도 정책을 사용합니다.
+- `door_command`는 기존 적용 이벤트입니다. HOLD가 유지되는 동안 매 스냅샷에 `HOLD`를 반복하지 않습니다.
+
+```json
+{
+  "timestamp": "2026-12-07T09:00:00Z",
+  "timestamp_us": 22881961,
+  "door_state": "OPEN",
+  "door_command": null,
+  "passengers": [],
+  "measured_door_state": "CLOSED"
+}
+```
 UNKNOWN은 미확정 상태로 보존하며 CLOSED로 변환하지 않습니다. z 필드는 추가하지 않습니다. ID는 정수 또는 문자열을 허용하며
 최종 Tracking ID 타입과 실제 결과 공급은 C 통합 시 확인해야 합니다.
 

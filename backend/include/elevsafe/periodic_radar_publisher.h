@@ -21,7 +21,8 @@ namespace elevsafe
         explicit RadarSnapshotSchedule(bool includeLost = false) : includeLost_(includeLost) {}
 
         void observe(std::int64_t timestampUs, std::vector<TrackOutput> tracks,
-            std::string_view doorState, std::optional<std::string_view> applied, Time now);
+            std::string_view doorState, std::optional<std::string_view> applied, Time now,
+            std::optional<sp::DoorState> measuredDoorState = std::nullopt);
         void updateDoor(std::string_view doorState, std::optional<std::string_view> applied);
         std::optional<Time> due() const { return due_; }
         std::optional<std::string> poll(Time now, std::chrono::system_clock::time_point publishedAt);
@@ -33,6 +34,7 @@ namespace elevsafe
         std::int64_t timestampUs_ = 0;
         std::vector<TrackOutput> tracks_;
         std::string doorState_;
+        std::optional<sp::DoorState> measuredDoorState_;
         std::optional<std::string> applied_;
     };
 
@@ -49,7 +51,8 @@ namespace elevsafe
         explicit PeriodicRadarPublisher(WebSocketServer& server, bool includeLost = false);
         ~PeriodicRadarPublisher();
         void observe(std::int64_t timestampUs, std::vector<TrackOutput> tracks,
-            std::string_view doorState, std::optional<std::string_view> applied = std::nullopt);
+            std::string_view doorState, std::optional<std::string_view> applied = std::nullopt,
+            std::optional<sp::DoorState> measuredDoorState = std::nullopt);
         void updateDoor(std::string_view doorState, std::optional<std::string_view> applied);
         void checkFailure();
         // Linearize session invalidation with enqueue. Does not drain WebSocket queues.

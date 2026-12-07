@@ -17,9 +17,12 @@ function snapshotText(data, binary, maxBytes) {
   const text = data.toString('utf8');
   const p = JSON.parse(text);
   const oneOf = (v, values) => values.includes(v);
-  if (!p || Array.isArray(p) || typeof p !== 'object' || Object.keys(p).length !== 5 ||
+  const doorStates = ['UNKNOWN', 'OPEN', 'CLOSED', 'OPENING', 'CLOSING'];
+  if (!p || Array.isArray(p) || typeof p !== 'object') throw new Error('Invalid snapshot');
+  const hasMeasured = Object.hasOwn(p, 'measured_door_state');
+  if (Object.keys(p).length !== (hasMeasured ? 6 : 5) ||
       typeof p.timestamp !== 'string' || !Number.isInteger(p.timestamp_us) || p.timestamp_us < 0 ||
-      !oneOf(p.door_state, ['UNKNOWN', 'OPEN', 'CLOSED', 'OPENING', 'CLOSING']) ||
+      !oneOf(p.door_state, doorStates) || (hasMeasured && !oneOf(p.measured_door_state, doorStates)) ||
       !oneOf(p.door_command, [null, 'OPEN', 'HOLD', 'CLOSE']) || !Array.isArray(p.passengers))
     throw new Error('Invalid snapshot');
   for (const v of p.passengers) {

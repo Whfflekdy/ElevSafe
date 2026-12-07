@@ -80,7 +80,8 @@ namespace elevsafe
 
     std::string trackingSnapshot(std::int64_t timestampUs, const std::vector<TrackOutput>& tracks,
         std::chrono::system_clock::time_point publishedAt, std::string_view doorState,
-        std::optional<std::string_view> doorCommand, bool includeLost)
+        std::optional<std::string_view> doorCommand, bool includeLost,
+        std::optional<sp::DoorState> measuredDoorState)
     {
         const auto seconds = std::chrono::system_clock::to_time_t(publishedAt);
         std::tm utc{};
@@ -112,9 +113,11 @@ namespace elevsafe
             }
             passengers.push_back(std::move(passenger));
         }
-        const auto text = nlohmann::json({{"timestamp", timestamp},
+        auto snapshot = nlohmann::json({{"timestamp", timestamp},
             {"timestamp_us", timestampUs}, {"door_state", doorState},
-            {"door_command", doorCommand ? nlohmann::json(*doorCommand) : nlohmann::json(nullptr)}, {"passengers", passengers}}).dump();
+            {"door_command", doorCommand ? nlohmann::json(*doorCommand) : nlohmann::json(nullptr)}, {"passengers", passengers}});
+        if (measuredDoorState) snapshot["measured_door_state"] = sp::doorStateToString(*measuredDoorState);
+        const auto text = snapshot.dump();
         if (!isSnapshot(text)) throw std::runtime_error("invalid tracking snapshot");
         return text;
     }

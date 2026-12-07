@@ -849,6 +849,7 @@ int main(int argc, char** argv)
                 emulatorAutoCycle ? &arrivalPending : nullptr);
             using Door = elevsafe::DoorSimulation;
             std::optional<std::int64_t> radarTimestamp;
+            std::optional<elevsafe::sp::DoorState> measuredDoorState;
             std::vector<TrackOutput> radarTracks;
             bool newRadarObservation = false;
             std::optional<Door::Time> lastRadarObservationAt;
@@ -1053,7 +1054,7 @@ int main(int argc, char** argv)
                 const auto snapshot = elevsafe::trackingSnapshot(*radarTimestamp, radarTracks,
                     std::chrono::system_clock::now(), Door::name(dashboardState()),
                     pendingDoorCommand ? std::optional{Door::name(*pendingDoorCommand)} : std::nullopt,
-                    includeLost);
+                    includeLost, measuredDoorState);
                 if (!websocket->publishSnapshot(snapshot)) throw std::runtime_error("emulator door snapshot publish failed");
                 ++snapshotsPublished;
                 lastPublish = now;
@@ -1067,7 +1068,7 @@ int main(int argc, char** argv)
             std::optional<elevsafe::sp::DoorState> lastDoorState;
             client.setFrameCallback([&pipeline, &client, &signal, &abProfile, benchmarkMode, quietFrames,
                 &summaryPrinted, &lastRadarObservationAt, reconnectEnabled, &firstTimestamp, &lastDoorState, &tracking, &websocket, &snapshotsPublished, &periodic,
-                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor, exhibitInitialSync, viewEstimator, &device, &retryBudget, session, &lastCRequest, &lastCInput](const elevsafe::RadarFrame& frame)
+                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &measuredDoorState, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor, exhibitInitialSync, viewEstimator, &device, &retryBudget, session, &lastCRequest, &lastCInput](const elevsafe::RadarFrame& frame)
             {
                 if (!benchmarkMode && !firstTimestamp)
                 {
@@ -1088,7 +1089,7 @@ int main(int argc, char** argv)
                 const auto pipelineStart = profiled ? Profile::Clock::now() : Profile::Clock::time_point{};
                 pipeline.onFrame(frame);
                 pipeline.drain([&signal, &profiled, quietFrames, reconnectEnabled, &lastDoorState, &tracking, &websocket, &snapshotsPublished, &periodic,
-                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor,
+                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &measuredDoorState, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor,
                 receivedAt, session, &lastCRequest, &lastRadarObservationAt, &lastCInput](const elevsafe::RadarFrame& pendingFrame)
                 {
                     if (signal)
@@ -1155,14 +1156,19 @@ int main(int argc, char** argv)
                                 }
                                 auto displayTracks = tracking->displayTracks(result.timestamp_us,
                                     std::move(observation.tracks));
+                                const auto measured = exhibitDemo ? std::optional{result.estimated_door_state} : std::nullopt;
                                 if (periodic)
                                 {
                                     const auto applied = virtualDoor.takeAppliedCommand();
                                     periodic->observe(result.timestamp_us, std::move(displayTracks),
                                         Door::name(virtualDoor.dashboardState()),
-                                        applied ? std::optional{Door::name(*applied)} : std::nullopt);
+                                        applied ? std::optional{Door::name(*applied)} : std::nullopt, measured);
                                 }
-                                else radarTracks = std::move(displayTracks);
+                                else
+                                {
+                                    radarTracks = std::move(displayTracks);
+                                    measuredDoorState = measured;
+                                }
                                 radarTimestamp = result.timestamp_us;
                                 lastRadarObservationAt = receivedAt;
                                 newRadarObservation = true;

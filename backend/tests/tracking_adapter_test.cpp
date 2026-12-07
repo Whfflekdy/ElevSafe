@@ -247,33 +247,45 @@ namespace
         track.state = TrackState::CONFIRMED;
         track.phase = elevsafe::Phase::INSIDE;
         track.safety = elevsafe::Safety::FALL;
-        schedule.observe(17, {track}, "OPENING", "OPEN", now);
+        schedule.observe(17, {track}, "OPENING", "OPEN", now, elevsafe::sp::DoorState::CLOSING);
         const auto first = Json::parse(schedule.poll(now, utc).value());
         expect(first["timestamp_us"] == 17 && first["door_command"] == "OPEN"
             && first["passengers"].size() == 1 && first["passengers"][0]["id"] == 42
-            && first["passengers"][0]["safety_state"] == "FALL", "first periodic observation was altered");
+            && first["passengers"][0]["safety_state"] == "FALL"
+            && first["measured_door_state"] == "CLOSING", "first periodic observation was altered");
         expect(!schedule.poll(now + 99ms, utc), "periodic slot emitted before 100ms");
         schedule.updateDoor("OPEN", std::nullopt);
         const auto second = Json::parse(schedule.poll(now + 100ms, utc + 1s).value());
         expect(second["timestamp"] != first["timestamp"] && second["timestamp_us"] == 17
             && second["door_state"] == "OPEN" && second["door_command"].is_null()
+            && second["measured_door_state"] == "CLOSING"
             && second["passengers"] == first["passengers"], "idle tick changed cached Radar fields or repeated a command");
 
-        schedule.observe(30, {}, "OPEN", std::nullopt, now + 120ms);
+        schedule.observe(30, {}, "OPEN", std::nullopt, now + 120ms, elevsafe::sp::DoorState::CLOSED);
         expect(schedule.due() == now + 200ms, "observation rescheduled the periodic slot");
         const auto late = Json::parse(schedule.poll(now + 450ms, utc + 2s).value());
         expect(late["timestamp_us"] == 30 && late["passengers"].empty()
+            && late["door_state"] == "OPEN" && late["measured_door_state"] == "CLOSED"
             && !schedule.poll(now + 450ms, utc) && !schedule.poll(now + 549ms, utc)
             && schedule.due() == now + 550ms, "late poll caught up missed slots or changed an empty observation");
 
-        schedule.observe(31, {track}, "CLOSING", "CLOSE", now + 460ms);
+        schedule.observe(31, {track}, "CLOSING", "CLOSE", now + 460ms, elevsafe::sp::DoorState::OPEN);
         schedule.end();
         expect(!schedule.due() && !schedule.poll(now + 10s, utc), "ended session emitted another snapshot");
+        schedule.observe(0, {}, "CLOSED", std::nullopt, now + 11s);
+        expect(!Json::parse(schedule.poll(now + 11s, utc).value()).contains("measured_door_state"),
+            "restarted schedule kept the previous measured state");
+        const auto direct = Json::parse(elevsafe::trackingSnapshot(30, {}, utc, "OPEN", std::nullopt,
+            false, elevsafe::sp::DoorState::CLOSED));
+        expect(direct["timestamp_us"] == 30 && direct["door_state"] == "OPEN"
+            && direct["measured_door_state"] == "CLOSED" && direct["door_command"].is_null(),
+            "direct snapshot lost one of the door states");
         Schedule replacement;
         expect(!replacement.poll(now + 10s, utc), "new session emitted before its first observation");
         replacement.observe(0, {}, "CLOSED", std::nullopt, now + 11s);
         const auto fresh = Json::parse(replacement.poll(now + 11s, utc).value());
         expect(fresh["timestamp_us"] == 0 && fresh["passengers"].empty()
+            && !fresh.contains("measured_door_state")
             && fresh["door_command"].is_null(), "previous session data leaked into the new session");
     }
 
