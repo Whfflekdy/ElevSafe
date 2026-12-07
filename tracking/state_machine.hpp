@@ -190,7 +190,7 @@ class StateMachine {
 
   void updateTrack(Track& k, const PersonObs& p, double t) {
     k.last_seen = t; k.zone = p.zone;
-    k.last_x = p.x; k.last_y = p.y; k.last_z = p.z_top;
+    k.last_x = p.x; k.last_y = p.y; k.last_z = p.z_top; k.last_z = p.z_top;
     if (!p.measured) return;             // 예측(LOST) 프레임은 z/y 이력에 넣지 않음
     if (k.first_t < 0) {
       k.first_t = t;
