@@ -44,7 +44,7 @@ struct Config {
   double fall_max_z_m        = 0.60;
   double two_stage_window_sec = 3.5;
   double two_stage_drop_m    = 0.80;
-  double two_stage_max_z_m   = 0.92;
+  double two_stage_max_z_m   = 0.62;
   double baseline_band_m     = 0.15;  // 평소 높이 갱신 허용 범위(쪼그려 앉기가 기준을 끌어내리지 않게)
   double baseline_alpha      = 0.05;
   double warmup_sec          = 2.0;   // 트랙 생성 후 FALL 판정 보류, baseline은 이 구간 중앙값
@@ -121,7 +121,8 @@ class StateMachine {
                                : ((it->second.safety != Safety::NORMAL) ? cfg_.lost_grace_danger_sec
                                                                         : cfg_.lost_grace_sec);
       if (t - it->second.last_seen > grace) {
-        if (it->first >= 0 && it->second.safety != Safety::NORMAL) {
+        const bool was_door_low = (it->first >= 0 && (it->second.phase == Phase::ENTERING || it->second.phase == Phase::EXITING) && it->second.last_z <= cfg_.threshold_low_z_m);
+        if (it->first >= 0 && (it->second.safety != Safety::NORMAL || was_door_low)) {
           const bool dp = (it->second.phase == Phase::ENTERING || it->second.phase == Phase::EXITING);
           lost_dangers_.push_back({it->second.last_x, it->second.last_y, it->second.last_seen,
                                    it->second.safety, it->second.fall_t, it->second.low_since, it->second.immobile_t, dp});
@@ -173,7 +174,7 @@ class StateMachine {
     double pending_fall_t = -1;          // 급하강 감지 후 실제 바닥 유지 검증 시작 시각
     double abs_low_since = -1;           // z_top <= abs_floor_z_m 이 시작된 시각
     double baseline = -1;
-    double last_x = 0, last_y = 0;
+    double last_x = 0, last_y = 0, last_z = 1.7;
     double first_t = -1;                 // 트랙이 처음 측정된 시각
     std::vector<double> warm;            // 워밍업 구간 z 샘플
     std::deque<std::pair<double, double>> zhist, zhist_long, yhist;
@@ -189,7 +190,7 @@ class StateMachine {
 
   void updateTrack(Track& k, const PersonObs& p, double t) {
     k.last_seen = t; k.zone = p.zone;
-    k.last_x = p.x; k.last_y = p.y;
+    k.last_x = p.x; k.last_y = p.y; k.last_z = p.z_top;
     if (!p.measured) return;             // 예측(LOST) 프레임은 z/y 이력에 넣지 않음
     if (k.first_t < 0) {
       k.first_t = t;
