@@ -318,7 +318,17 @@ int main(int argc, char** argv)
         status.stage = "connect";
 #ifdef _WIN32
         status.errorCode = WSAEFAULT;
-        expect(!Client::retryable(status, true), "10014 must not be retried");
+        for (const auto* operation : {"connect", "connect_SO_ERROR"})
+        {
+            status.socketOperation = operation;
+            expect(Client::retryable(status, true), "connect 10014 should use the reconnect budget");
+        }
+        status.socketOperation = "nonblocking_setup";
+        expect(!Client::retryable(status, true), "socket setup 10014 must not be retried");
+        status.stage = "receive";
+        status.socketOperation = "recv";
+        expect(!Client::retryable(status, true), "receive 10014 must not be retried");
+        status.stage = "connect";
         status.errorCode = WSAEADDRINUSE;
         expect(!Client::retryable(status, true), "10048 must not be retried");
         status.errorCode = WSAECONNREFUSED;
@@ -360,7 +370,7 @@ int main(int argc, char** argv)
             && status.stage == "stopped", "idle receive cancellation");
         expect(Clock::now() - start < std::chrono::seconds(2), "receive cancellation took too long");
         testReceiveIdle();
-        std::cout << "retina_reconnect_test passed: policy, 10014 rejection, expired deadline, owner-thread receive cancellation\n";
+        std::cout << "retina_reconnect_test passed: policy, phase-specific 10014 policy, expired deadline, owner-thread receive cancellation\n";
     }
     catch (const std::exception& error)
     {

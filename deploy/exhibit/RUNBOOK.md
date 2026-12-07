@@ -113,6 +113,13 @@ Emulator HTTP 8000, 시연 제어 포트 19800을 사용합니다.
 
 ### 실행과 PCR 전환
 
+전달받은 config.local.json을 deploy/exhibit 폴더에 넣으면 됩니다.
+
+시연 모드의 기본 루프 설정은 `Stop at end`입니다. 마지막 프레임은 한 번 보내고
+현재 재생은 완료됩니다. 이전 장면을 다시 보려면 `Replay selected scenario`를 눌러
+새 승인과 첫 프레임을 기다립니다. 단순 TCP 재연결과 lease 갱신은 재생을 재시작하지
+않습니다. 완료된 장면에서 위험 HOLD가 남았다면 기존 정상 전환 조건을 확인합니다.
+
 폴더를 어디에 복사하든 패키지 루트에서 PowerShell 창 두 개를 열어 각각 실행합니다.
 
 ~~~powershell
@@ -134,7 +141,7 @@ powershell.exe -NoProfile -File .\deploy\exhibit\Start-Bridge.ps1
 
 ### 빌드와 검증
 
-- ElevSafe 통합 기준은 `beb67a08f6daf88e1ca4ae77256da4e01d500829`입니다.
+- ElevSafe 통합 기준은 `43ffd85ee22f88bf49e3b1bc177b083d71230706`입니다.
   VS 2022 Developer PowerShell에서 루트 CMake를 Release x64로 빌드하고
   `ctest --test-dir <build> -C Release --output-on-failure`를 실행합니다.
   `node --test deploy/exhibit/scenarios.test.js`로 시나리오 매핑과 전환 보호를 검사합니다.
@@ -172,7 +179,8 @@ S3-7 → S4-4 → S3-7 → S4-5 → S3-7 순서로 Windows GUI에서 검증했�
 자동으로 재연결합니다.
 
 검증 Windows에서는 연결 전단의 일시적 Winsock `EFAULT`가 관측됐습니다.
-상태 조회와 요청 전송 전에 실패한 연결만 제한적으로 재시도합니다. 승인과 INHIBIT 검사는
+상태 조회, 같은 epoch 승인 갱신, 그리고 전송 전 연결 단계에서 실패한 제어 요청만
+700ms 전체 기한 안에 최대 다섯 번 시도합니다. 승인과 INHIBIT 검사는
 그대로 유지합니다. 계속 실패하면 Emulator 승인 상태, Backend 종료 및 포트 점유를
 확인합니다.
 

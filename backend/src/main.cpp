@@ -838,7 +838,6 @@ int main(int argc, char** argv)
                     if (!signal->ok()) throw std::runtime_error("SignalPipeline reinitialization failed");
                     if (signal->usesBackground() != initialBackground)
                         throw std::runtime_error("Background activation changed across Radar sessions");
-                    if (reconnectDoorState) signal->seedDoorState(*reconnectDoorState);
                     std::cerr << "SignalPipeline ready: config=" << *signalConfigPath
                               << " background=" << (signal->usesBackground() ? "enabled" : "disabled") << '\n';
                 }
@@ -1089,12 +1088,16 @@ int main(int argc, char** argv)
             std::optional<elevsafe::sp::DoorState> lastDoorState;
             client.setFrameCallback([&pipeline, &client, &signal, &abProfile, benchmarkMode, quietFrames,
                 &summaryPrinted, &lastRadarObservationAt, reconnectEnabled, &firstTimestamp, &lastDoorState, &tracking, &websocket, &snapshotsPublished, &periodic,
-                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor, exhibitInitialSync, viewEstimator, &device, &retryBudget, session, &lastCRequest, &lastCInput, managedExhibit](const elevsafe::RadarFrame& frame)
+                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor, exhibitInitialSync, viewEstimator, &device, &retryBudget, session, &lastCRequest, &lastCInput, managedExhibit, &reconnectDoorState](const elevsafe::RadarFrame& frame)
             {
                 if (!benchmarkMode && !firstTimestamp)
                 {
                     firstTimestamp = frame.timestampUs;
-                    if (exhibitInitialSync && session > 1 && device->takeReplayDeclaration())
+                    const bool declaredReplay = exhibitInitialSync && session > 1 && device->takeReplayDeclaration();
+                    // The confirmed, approved replay has a fresh B observation history.
+                    if (signal && session > 1 && reconnectDoorState && !(managedExhibit && declaredReplay))
+                        signal->seedDoorState(*reconnectDoorState);
+                    if (declaredReplay)
                     {
                         initialSync = model::ExhibitInitialSync(true, viewEstimator, managedExhibit);
                         // A locally confirmed replay is a new recovery epoch. Plain reconnects never reset it.

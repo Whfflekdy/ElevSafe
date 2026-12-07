@@ -108,6 +108,24 @@ function preparation(backend, scenario, state) {
   return 'wait';
 }
 
+async function requestWithRetry(route, method, send, log = console.warn) {
+  const signal = AbortSignal.timeout(700);
+  const backoff = [25, 50, 100, 200];
+  const safeToRepeat = method === 'GET' || route.startsWith('renew/');
+  for (let attempt = 0; ; ++attempt) {
+    signal.throwIfAborted();
+    try {
+      return await send(signal);
+    } catch (error) {
+      const cause = error.cause;
+      if (signal.aborted || attempt >= backoff.length || cause?.code !== 'EFAULT' ||
+          (!safeToRepeat && cause.syscall !== 'connect')) throw error;
+      log('[exhibit] EFAULT on ' + method + ' ' + route + ', retry ' + (attempt + 1));
+      await delay(backoff[attempt], undefined, { signal });
+    }
+  }
+}
+
 async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
   const resolveScenario = await scenarios(root);
   const settings = await fs.readFile(path.join(root, 'config.local.json'), 'utf8')
@@ -124,25 +142,16 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
   }
   const token = crypto.randomBytes(32).toString('hex');
   const authority = 'http://127.0.0.1:19800';
-  async function request(route, method = 'GET') {
-    const signal = AbortSignal.timeout(700);
-    const send = () => fetch(authority + '/v1/' + route, { method, redirect: 'error',
-      headers: { 'X-ElevSafe-Exhibit': token }, signal });
-    try {
-      return await send();
-    } catch (error) {
-      const cause = error.cause;
-      // Retry only when Winsock failed before sending the request.
-      if (cause?.code !== 'EFAULT' || (method !== 'GET' && cause.syscall !== 'connect')) throw error;
-      await delay(100, undefined, { signal });
-      return send();
-    }
+  function request(route, method = 'GET') {
+    return requestWithRetry(route, method, signal => fetch(authority + '/v1/' + route, {
+      method, redirect: 'error', headers: { 'X-ElevSafe-Exhibit': token }, signal
+    }));
   }
   async function readSelection() {
     const response = await request('state');
     if (!response.ok) throw Error('Emulator control refused.');
     const [epoch, selected, phase, count] = (await response.text()).split('\n');
-    if (!/^\d+$/.test(epoch) || !['waiting', 'cutting', 'approved', 'streaming'].includes(phase) ||
+    if (!/^\d+$/.test(epoch) || !['waiting', 'cutting', 'approved', 'streaming', 'completed'].includes(phase) ||
         !/^[01]$/.test(count)) throw Error('Invalid Emulator state response.');
     return { epoch, selected, phase, count: Number(count) };
   }
@@ -154,7 +163,7 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
     cwd: path.dirname(emulatorExe), stdio: 'ignore',
     env: { ...process.env, ELEVSAFE_EXHIBIT_TOKEN: token, ELEVSAFE_EXHIBIT_RECORDINGS: recordings }
   });
-  let stopping = false, backend, epoch, scenario, approved = false;
+  let stopping = false, backend, epoch, scenario, approved = false, completed = false;
   const interrupt = () => { stopping = true; };
   process.on('SIGINT', interrupt);
   try {
@@ -174,6 +183,7 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
       if (epoch !== state.epoch) {
         epoch = state.epoch;
         approved = false;
+        completed = false;
         scenario = null;
         if (state.selected) {
           try { scenario = await resolveScenario(state.selected); }
@@ -209,6 +219,10 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
             : '. Declare physical CLOSED with both buttons when the door is closed.'));
         }
         if (approved) {
+          if (state.phase === "completed" && !completed) {
+            completed = true;
+            console.log("Playback completed for " + scenario.id + ".");
+          }
           if (!backend.ready) throw Error('Hardware readiness was lost during playback.');
           if (!(await request('renew/' + epoch, 'POST')).ok) {
             // An intervening GUI selection invalidates the old epoch server-side.
@@ -237,4 +251,4 @@ async function main(root, { virtual = false, virtualReplay = virtual } = {}) {
 if (require.main === module) {
   main(__dirname, { virtual: process.argv.includes("--virtual") }).catch(error => { console.error('[exhibit] ' + error.message); process.exitCode = 1; });
 }
-module.exports = { main, monitor, stopBackend, portReleased, preparation };
+module.exports = { requestWithRetry, main, monitor, stopBackend, portReleased, preparation };

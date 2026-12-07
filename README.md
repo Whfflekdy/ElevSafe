@@ -55,6 +55,7 @@ D Frontend는 [기존 npm 빌드](frontend/README.md)를 사용하며, C Trackin
 `Start-ElevSafe.ps1 -Virtual`로 COM 포트 없이 가상 문을 실행할 수 있습니다.
 가상 문과 실물 Exhibit는 같은 시나리오 매핑을 사용합니다. 운영 패키지의 PCR, 배경 맵과
 비공개 학교 연결 설정은 팀 승인 경로로 준비합니다.
+시연 모드의 PCR은 마지막 프레임에서 멈춥니다. 같은 PCR을 다시 보려면 Emulator에서 해당 시나리오를 다시 선택하세요.
 
 ## 공통 좌표계
 

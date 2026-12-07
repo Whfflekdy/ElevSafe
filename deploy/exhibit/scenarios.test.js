@@ -7,8 +7,9 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const net = require('node:net');
+const { setTimeout: delay } = require('node:timers/promises');
 const { scenarios } = require('./scenarios');
-const { preparation, stopBackend, portReleased } = require('./scenario-runner');
+const { requestWithRetry, preparation, stopBackend, portReleased } = require('./scenario-runner');
 
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ElevSafe 테스트 '));
@@ -119,4 +120,47 @@ test('does not treat an occupied WebSocket port as released', async t => {
   });
   t.after(() => server.close());
   await assert.rejects(portReleased(server.address().port), /still occupied/);
+});
+
+function winsockFault(syscall) {
+  return new Error('fetch failed', { cause: { code: 'EFAULT', syscall } });
+}
+
+test('state and renewal retry up to five times using one request deadline', async () => {
+  for (const [route, method] of [['state', 'GET'], ['renew/17', 'POST']]) {
+    const signals = [];
+    const log = [];
+    await assert.rejects(requestWithRetry(route, method, async signal => {
+      signals.push(signal);
+      throw winsockFault('read');
+    }, message => log.push(message)), /fetch failed/);
+    assert.equal(signals.length, 5);
+    assert.ok(signals.every(signal => signal === signals[0]));
+    assert.equal(log.length, 4);
+  }
+});
+
+test('approve and shutdown are repeated only after a connect fault', async () => {
+  for (const route of ['approve/17', 'shutdown']) {
+    let calls = 0;
+    const run = syscall => requestWithRetry(route, 'POST', async () => {
+      if (++calls === 1) throw winsockFault(syscall);
+      return 'ok';
+    }, () => {});
+    await assert.rejects(run('read'), /fetch failed/);
+    assert.equal(calls, 1);
+    calls = 0;
+    assert.equal(await run('connect'), 'ok');
+    assert.equal(calls, 2);
+  }
+});
+
+test('700 ms deadline aborts a renewal during backoff without another send', async () => {
+  let calls = 0;
+  await assert.rejects(requestWithRetry('renew/17', 'POST', async signal => {
+    ++calls;
+    await delay(680, undefined, { signal });
+    throw winsockFault('connect');
+  }, () => {}), error => error.name === 'AbortError' || error.name === 'TimeoutError');
+  assert.equal(calls, 1);
 });
