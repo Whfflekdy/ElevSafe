@@ -44,6 +44,7 @@ DoorStateConfig DoorStateConfig::fromConfig(const Config& cfg) {
     c.motion_on  = cfg.getFloat("door_state.motion.on",  100.0f);
     c.motion_off = cfg.getFloat("door_state.motion.off",  30.0f);
     c.motion_reverse_speed = cfg.getFloat("door_state.motion.reverse_speed", 0.10f);
+    c.motion_max_flip = cfg.getFloat("door_state.motion.max_flip", 0.0f);
     const std::string init = cfg.getString("door_state.motion.initial", "UNKNOWN");
     if (init == "OPEN")         c.motion_initial = DoorState::OPEN;
     else if (init == "CLOSED")  c.motion_initial = DoorState::CLOSED;
@@ -105,21 +106,25 @@ DoorState DoorStateEstimator::updateView(std::size_t n) {
 
 void DoorStateEstimator::updateMotion(const Frame& points) {
     // 1. 이번 프레임에서 문짝 상자 안의 "움직이는 점" 수와 도플러 합
-    std::size_t m = 0;
+    std::size_t m = 0, pos = 0;
     float dsum = 0.0f;
     for (const auto& p : points) {
         if (config_.motion_zone.contains(p) && std::fabs(p.doppler) >= config_.motion_min_doppler) {
             ++m;
             dsum += p.doppler;
+            if (p.doppler > 0.0f) ++pos;
         }
     }
+    //    이 프레임의 다수 방향 (막대·팔 거르기용). 점이 3개 미만이거나 반반이면 0
+    int sign = 0;
+    if (m >= 3 && 2 * pos != m) sign = (2 * pos > m) ? 1 : -1;
 
     // 2. 최근 window 프레임 합
-    motion_.push_back({m, dsum});
+    motion_.push_back({m, dsum, sign});
     if (motion_.size() > config_.window) motion_.pop_front();
     std::size_t msum = 0;
     double wdsum = 0.0;
-    for (const auto& [c, d] : motion_) { msum += c; wdsum += d; }
+    for (const auto& f : motion_) { msum += f.count; wdsum += f.dsum; }
     motion_sum_ = msum;
 
     // 3. 움직임 시작: 합이 on 이상.
@@ -128,6 +133,9 @@ void DoorStateEstimator::updateMotion(const Frame& points) {
         if (static_cast<float>(msum) >= config_.motion_on) {
             moving_ = true;
             motion_seen_ = true;
+            event_prev_ = state_;                // 막대·팔로 판정되면 여기로 되돌림
+            event_signs_.clear();
+            for (const auto& f : motion_) event_signs_.push_back(f.sign);   // 시작 window 포함
             event_dsum_ = wdsum;                 // 시작한 window 의 도플러부터 쌓기
             state_ = (wdsum < 0.0) ? DoorState::CLOSING : DoorState::OPENING;   // 시작 window 도플러 부호로 방향
         }
@@ -152,7 +160,23 @@ void DoorStateEstimator::updateMotion(const Frame& points) {
     if (static_cast<float>(msum) <= config_.motion_off) {
         moving_ = false;
         state_ = (event_dsum_ < 0.0) ? DoorState::CLOSED : DoorState::OPEN;
+        // 막대·팔 거르기: 방향이 자주 바뀐 움직임은 문이 아님 → 움직임 전 상태로 되돌림 (끝난 프레임은 빼고 계산)
+        if (config_.motion_max_flip > 0.0f && flipRatio(event_signs_) >= config_.motion_max_flip)
+            state_ = event_prev_;
+        return;
     }
+    event_signs_.push_back(sign);
+}
+
+float DoorStateEstimator::flipRatio(const std::vector<int>& signs) {
+    int prev = 0, n = 0, flips = 0;
+    for (int s : signs) {
+        if (s == 0) continue;
+        if (prev != 0 && s != prev) ++flips;
+        prev = s;
+        ++n;
+    }
+    return n >= 2 ? static_cast<float>(flips) / static_cast<float>(n - 1) : 0.0f;
 }
 
 DoorState DoorStateEstimator::update(const Frame& points) {
