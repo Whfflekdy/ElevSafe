@@ -1888,6 +1888,25 @@ void measuredFollowVirtual()
     follow.observe(Follow::RadarState::OPEN);
     check(follow.target(Door::State::Closed) == Door::Command::Open &&
           !follow.target(Door::State::Closing), "OPEN target but no automatic reversal");
+    follow.systemClosed();
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(!follow.target(Door::State::Closed), "automatic close survives old OPEN");
+    for (auto intermediate : {Follow::RadarState::OPENING, Follow::RadarState::CLOSING, Follow::RadarState::UNKNOWN})
+    {
+        follow.observe(Follow::RadarState::CLOSED);
+        follow.observe(intermediate);
+        for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+        check(!follow.target(Door::State::Closed), "single CLOSED and direction cannot release automatic close");
+    }
+    follow.revoke();
+    renew();
+    check(read(follow).has_value(), "recover same epoch");
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(!follow.target(Door::State::Closed), "lease interruption preserves automatic close");
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::CLOSED);
+    check(follow.target(Door::State::Open) == Door::Command::Close, "stable CLOSED permits normal close");
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(follow.target(Door::State::Closed) == Door::Command::Open, "new cycle can open");
     const auto reach = [&](Door::Command command, Door::State target) {
         door.poll(Door::Clock::now());
         renew();

@@ -906,6 +906,7 @@ int main(int argc, char** argv)
             std::optional<model::HardwareBridge::Ticket> remoteTicket;
             model::ExhibitDoorCycle exhibitCycle;
             model::ExhibitMeasuredFollow measuredFollow;
+            std::optional<model::HardwareBridge::Ticket> automaticCloseTicket;
             bool followReplay = session == 1;
             bool followManual = false;
             const auto followDeviceEpoch = feedbackDoor ? feedbackDoor->deviceEpoch() : 0;
@@ -927,6 +928,16 @@ int main(int argc, char** argv)
                 if (feedbackDoor)
                 {
                     feedbackDoor->poll(now);
+                    if (automaticCloseTicket)
+                    {
+                        if (feedbackDoor->estimated(*automaticCloseTicket) && feedbackDoor->applied(*automaticCloseTicket))
+                        {
+                            measuredFollow.systemClosed();
+                            automaticCloseTicket.reset();
+                        }
+                        else if (feedbackDoor->ticket() != automaticCloseTicket)
+                            automaticCloseTicket.reset();
+                    }
                     if (device->incompatibleMeasuredFollow())
                         throw std::runtime_error("Serial measured door follow requires Exhibit firmware 0x000203 and CanMeasuredFollow. Use the matching pair or run without the option.");
                     if (initialSync.pending())
@@ -1067,6 +1078,7 @@ int main(int argc, char** argv)
                         feedbackDoor->applyExhibitAuto(Door::Command::Close))
                     {
                         exhibitCycle.applied(Door::Command::Close);
+                        if (measuredFollowEnabled) automaticCloseTicket = feedbackDoor->ticket();
                         consumed |= measuredFollowEnabled;
                     }
                     if (measuredFollowEnabled)

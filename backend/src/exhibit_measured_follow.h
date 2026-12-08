@@ -26,6 +26,12 @@ namespace elevsafe::model
 
         void pause() { endpoint_.reset(); count_ = 0; }
 
+        void systemClosed()
+        {
+            pause();
+            waitForClosed_ = true;
+        }
+
         void revoke()
         {
             if (permit_) permit_->store(false);
@@ -61,16 +67,18 @@ namespace elevsafe::model
                 observation + seconds(1))};
         }
 
-        std::optional<Door::Command> target(Door::State state) const
+        std::optional<Door::Command> target(Door::State state)
         {
             if (!endpoint_ || count_ < 3) return {};
-            if (*endpoint_ == RadarState::OPEN && state == Door::State::Closed) return Door::Command::Open;
+            if (*endpoint_ == RadarState::CLOSED) waitForClosed_ = false;
+            if (!waitForClosed_ && *endpoint_ == RadarState::OPEN && state == Door::State::Closed) return Door::Command::Open;
             if (*endpoint_ == RadarState::CLOSED && state == Door::State::Open) return Door::Command::Close;
             return {};
         }
 
     private:
         std::optional<RadarState> endpoint_;
+        bool waitForClosed_{};
         unsigned count_{};
         std::uint64_t epoch_{};
         std::shared_ptr<std::atomic_bool> permit_;
