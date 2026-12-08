@@ -507,7 +507,8 @@ extern "C" void app_main()
                                      .estimatedTravel = profile.rampMs, .exhibitDemo = exhibitDemo,
                                      .estimatedCloseTravel = profile.closeRampMs,
                                      .syncOpenTravel = exhibitDemo ? elevsafe::door_timing::initialSyncOpenMs : 0,
-                                     .syncCloseTravel = exhibitDemo ? elevsafe::door_timing::closeMs : 0},
+                                     .syncCloseTravel = exhibitDemo ? elevsafe::door_timing::closeMs : 0,
+                                     .measuredFollow = exhibitDemo},
                                  DeviceIo::send, &io,
                                  true, Device::Esp32Wroom32E, pwmBuild);
     InitialGesture gesture;

@@ -124,3 +124,18 @@ sensor-confirmed meaning. See the [ESP32 board guide](boards/esp32_devkitc/READM
 The ESP32 exhibit image uses the calibrated 1000 µs CLOSED and 2500 µs OPEN targets. The shared door timing profile specifies 2680 ms opening and 2350 ms closing. The ESP32 interpolates from its last applied target using elapsed time; the Backend uses matching device estimates for the state and owns the normal 4-second dwell. The Exhibit identity version is 0x000202. Pair it with a matching Backend. An explicitly armed emulator session can send INIT_SYNC or INIT_SYNC_FAST under the same boot, session and request protections. The physical Exhibit uses 1300 ms for initial OPEN and the normal 2350 ms for initial CLOSE. The virtual Exhibit exercises a 1150 ms initial CLOSE candidate. Physical S3-7 trials confirmed initial OPEN and ordinary C-driven CLOSE twice. The 1150 ms initial CLOSE has model coverage only. Calibration-only firmware and the normal bench safety profiles remain separate.
 
 A CLOSED declaration confirms the visual starting position without powering the servo. Position after a move is an open-loop estimate. The Stage 22 exhibit retains the open pulse during normal open dwell and HOLD, and releases PWM after the closing target settles. Mid-motion reversal, inhibit and connection loss preserve their output protections.
+
+### Exhibit Serial measured follow
+
+The opt-in Exhibit ESP32 build advertises firmware 0x000203 and CanMeasuredFollow (bit 1024).
+The compatible Backend includes ArmMeasuredFollow (bit 2048) in ENABLE_DEMO when
+measured following is configured. The arm may accompany ArmInitialSync, and INHIBIT,
+STOP or a lost device session clears it. The MEASURED_FOLLOW source uses existing
+COMMAND/ACK/APPLIED/ESTIMATED records and is accepted only for OPEN/CLOSE on a
+ready, explicitly armed Exhibit ESP32 session. Ordinary AUTO OPEN stays blocked.
+
+The Backend owns the Radar approval, epoch, lease and safety decision. It checks
+these before queueing and writing. The ESP32 validates the negotiated arm and its
+own boot, session and request IDs. Serial PING only maintains the device link.
+The new Backend accepts 0x000202 in independent mode. The new measured mode
+requires 0x000203. Keep the original Backend and firmware together for rollback.

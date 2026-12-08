@@ -23,6 +23,7 @@ class HardwareBridge
     struct Authorization {
         std::shared_ptr<const std::atomic_bool> current;
         std::chrono::steady_clock::time_point expires{};
+        bool measuredFollow{};
         bool valid() const { return !current || (current->load() && std::chrono::steady_clock::now() < expires); }
     };
     enum class Outcome { Response, Expired, Cancelled };
@@ -39,10 +40,12 @@ class HardwareBridge
         std::uint64_t failedGeneration{};
     };
     explicit HardwareBridge(std::unique_ptr<Transport>, bool feedback = false);
-    HardwareBridge(std::unique_ptr<Transport>, FeedbackMode, bool initialSync = false, bool virtualReplay = false);
+    HardwareBridge(std::unique_ptr<Transport>, FeedbackMode, bool initialSync = false, bool virtualReplay = false, bool measuredFollow = false);
     std::optional<Ticket> submitFeedback(Command, Source, std::optional<Ticket> replace = {});
     std::optional<Ticket> submitFeedback(Command, Source, std::optional<Ticket>, Authorization);
     bool timedFeedback() const;
+    bool serialMeasuredFollow() const { return measuredFollow_ && mode_ == FeedbackMode::ExhibitSerial; }
+    bool incompatibleMeasuredFollow() const;
     bool mockTimedFeedback() const { return mode_ == FeedbackMode::TimedVirtual || mode_ == FeedbackMode::ExhibitVirtual; }
     bool exhibitFeedback() const { return mode_ == FeedbackMode::ExhibitSerial || mode_ == FeedbackMode::ExhibitVirtual; }
     Feedback drainFeedback();
@@ -64,6 +67,7 @@ class HardwareBridge
         Authorization authorization;
     };
     void run() noexcept;
+    bool compatibleFirmware(const Message&) const;
     void setReady(bool);
     void report(Ticket, std::optional<Message>);
     void reportLocked(Result);
@@ -72,6 +76,7 @@ class HardwareBridge
     const FeedbackMode mode_;
     const bool feedbackEnabled_;
     const bool virtualReplay_;
+    const bool measuredFollow_;
     enum class ReplayDeclaration { None, Waiting, Confirmed };
     bool initialSync_;
     ReplayDeclaration replayDeclaration_{};

@@ -43,7 +43,8 @@ enum class Source
     Remote,
     Auto,
     InitialSync,
-    InitialSyncFast
+    InitialSyncFast,
+    MeasuredFollow
 };
 enum class State
 {
@@ -71,10 +72,11 @@ enum class Reason
     Cancelled
 };
 enum class Device : Id { Unknown = 0, Virtual = 1, NucleoG474RE = 2, Esp32Wroom32E = 3 };
-enum Capability : Id { CanInhibit = 1, PwmBuild = 2, Recovered = 4, OutputAllowed = 8, MotionReady = 16, InhibitLatched = 32, TimedEstimate = 64, IntegratedDemo = 128, ExhibitDemo = 256, ArmInitialSync = 512 };
+enum Capability : Id { CanInhibit = 1, PwmBuild = 2, Recovered = 4, OutputAllowed = 8, MotionReady = 16, InhibitLatched = 32, TimedEstimate = 64, IntegratedDemo = 128, ExhibitDemo = 256, ArmInitialSync = 512, CanMeasuredFollow = 1024, ArmMeasuredFollow = 2048 };
 constexpr Id firmwareVersion = 0x000200; // Virtual and board format is major.minor.patch packed in bytes.
 // Exhibit contract with opt-in initial synchronization.
 constexpr Id exhibitFirmwareVersion = 0x000202;
+constexpr Id measuredFollowFirmwareVersion = 0x000203;
 constexpr bool initialSyncSource(Source source)
 {
     return source == Source::InitialSync || source == Source::InitialSyncFast;

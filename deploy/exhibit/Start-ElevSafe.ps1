@@ -7,7 +7,8 @@ param(
     [Parameter(ParameterSetName = 'Explicit')][ValidateRange(1,65535)][int]$RadarPort = 29172,
     [Parameter(ParameterSetName = 'Explicit')][ValidateRange(1,65535)][int]$WsPort = 8080,
     [Parameter(ParameterSetName = 'Explicit')][switch]$RemoteControl,
-    [Parameter(ParameterSetName = 'Auto')][switch]$Virtual
+    [Parameter(ParameterSetName = 'Auto')][switch]$Virtual,
+    [Parameter(ParameterSetName = 'Auto')][switch]$MeasuredDoorFollow
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,6 +20,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Auto') {
     }
     $runnerArgs = @()
     if ($Virtual) { $runnerArgs += '--virtual' }
+    if ($MeasuredDoorFollow) { $runnerArgs += '--measured-door-follow' }
     & $node.Source (Join-Path $PSScriptRoot 'scenario-runner.js') @runnerArgs
     exit $LASTEXITCODE
 }

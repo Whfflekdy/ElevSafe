@@ -23,15 +23,16 @@ struct Pending
     bool retried{}, acked{};
     HardwareBridge::Ticket ticket{};
     bool applied{};
+    HardwareBridge::Authorization authorization;
 };
 } // namespace
 HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, bool feedback)
     : HardwareBridge(std::move(transport), feedback ? FeedbackMode::Virtual : FeedbackMode::Legacy)
 {}
-HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, FeedbackMode mode, bool initialSync, bool virtualReplay)
+HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, FeedbackMode mode, bool initialSync, bool virtualReplay, bool measuredFollow)
     : transport_(std::move(transport)), mode_(mode), feedbackEnabled_(mode != FeedbackMode::Legacy),
       virtualReplay_(virtualReplay && mode == FeedbackMode::ExhibitVirtual),
-    initialSync_(initialSync && exhibitFeedback()), thread_(&HardwareBridge::run, this)
+    measuredFollow_(measuredFollow && (virtualReplay_ || mode == FeedbackMode::ExhibitSerial)), initialSync_(initialSync && exhibitFeedback()), thread_(&HardwareBridge::run, this)
 {
 }
 HardwareBridge::~HardwareBridge()
@@ -66,7 +67,7 @@ bool HardwareBridge::ready() const
 bool HardwareBridge::submit(Command cmd, Source source)
 {
     std::lock_guard lock(mutex_);
-    if (!ready_ || stopping_ || queue_.size() >= 16 || initialSyncSource(source))
+    if (!ready_ || stopping_ || queue_.size() >= 16 || initialSyncSource(source) || source == Source::MeasuredFollow)
         return false;
     queue_.push_back({cmd, source, clockMs()});
     cv_.notify_one();
@@ -84,10 +85,14 @@ std::optional<HardwareBridge::Ticket> HardwareBridge::submitFeedback(
     const bool safety = replace && source == Source::Auto && cmd == Command::Hold;
     const bool syncReplacement = replace && initialSync_ &&
         (initialSyncSource(source) || source == Source::Remote || source == Source::Local);
-    if (!feedbackEnabled_ || !ready_ || stopping_ || reset_ || !authorization.valid() ||
+    const bool measured = authorization.measuredFollow && measuredFollow_ && authorization.current &&
+        source == (serialMeasuredFollow() ? Source::MeasuredFollow : Source::Auto) &&
+        !replace && (cmd == Command::Open || cmd == Command::Close) &&
+        (!serialMeasuredFollow() || (feedback_.identity && compatibleFirmware(*feedback_.identity)));
+    if (((authorization.measuredFollow || source == Source::MeasuredFollow) && !measured) || !feedbackEnabled_ || !ready_ || stopping_ || reset_ || !authorization.valid() ||
         (timedFeedback() && source == Source::Remote && !authorization.current) ||
         (mode_ == FeedbackMode::TimedSerial && source == Source::Auto) ||
-        (exhibitFeedback() && source == Source::Auto && cmd == Command::Open) ||
+        (exhibitFeedback() && source == Source::Auto && cmd == Command::Open && !measured) ||
         (initialSyncSource(source) && (!initialSync_ || (cmd != Command::Open && cmd != Command::Close))) ||
         (!safety && queue_.size() >= 16) ||
         (replace && (safetyHold_ || (!safety && !syncReplacement))))
@@ -221,6 +226,21 @@ void HardwareBridge::invalidate()
     reset_ = true;
     cv_.notify_all();
 }
+bool HardwareBridge::compatibleFirmware(const Message& identity) const
+{
+    const bool followFirmware = mode_ == FeedbackMode::ExhibitSerial &&
+        identity.device == Device::Esp32Wroom32E && identity.firmware == measuredFollowFirmwareVersion &&
+        (identity.flags & CanMeasuredFollow);
+    if (serialMeasuredFollow()) return followFirmware;
+    return followFirmware || identity.firmware == (exhibitFeedback() ? exhibitFirmwareVersion : firmwareVersion);
+}
+
+bool HardwareBridge::incompatibleMeasuredFollow() const
+{
+    std::lock_guard lock(mutex_);
+    return serialMeasuredFollow() && feedback_.identity && !compatibleFirmware(*feedback_.identity);
+}
+
 void HardwareBridge::setReady(bool value)
 {
     std::lock_guard lock(mutex_);
@@ -228,7 +248,7 @@ void HardwareBridge::setReady(bool value)
         ++feedback_.failedGeneration;
     const auto demoFlags = CanInhibit | TimedEstimate | IntegratedDemo | Recovered | MotionReady | OutputAllowed;
     const auto demoReady = feedback_.identity && feedback_.status &&
-        feedback_.identity->firmware == (exhibitFeedback() ? exhibitFirmwareVersion : firmwareVersion) &&
+        compatibleFirmware(*feedback_.identity) &&
         feedback_.status->firmware == feedback_.identity->firmware &&
         feedback_.identity->device == (mockTimedFeedback() ? Device::Virtual : Device::Esp32Wroom32E) &&
         feedback_.status->device == feedback_.identity->device &&
@@ -288,6 +308,10 @@ void HardwareBridge::run() noexcept
                         if (m.type == Type::Command &&
                             (feedback_.inhibit != InhibitState::Idle || (timedFeedback() && !ready_) || !authorization.valid()))
                             return false;
+                        if (m.source == Source::MeasuredFollow && (!serialMeasuredFollow() ||
+                            !authorization.measuredFollow || !authorization.current || !feedback_.identity ||
+                            !compatibleFirmware(*feedback_.identity) || feedback_.identity->boot != m.boot ||
+                            feedback_.identity->session != m.session)) return false;
                     }
                     // A write already handed to the transport may finish during cancellation.
                     transport_->write(encode(m).view(), clockMs());
@@ -339,7 +363,7 @@ void HardwareBridge::run() noexcept
                                 const Id recovery = CanInhibit | IntegratedDemo | TimedEstimate | Recovered;
                                 if (timedFeedback() && feedback_.inhibit == InhibitState::Confirmed &&
                                     feedback_.identity && m.device == feedback_.identity->device &&
-                                    m.firmware == (exhibitFeedback() ? exhibitFirmwareVersion : firmwareVersion) &&
+                                    compatibleFirmware(m) &&
                                     (m.flags & (recovery | InhibitLatched | MotionReady | OutputAllowed)) == recovery)
                                 {
                                     feedback_.inhibit = InhibitState::Idle;
@@ -515,7 +539,7 @@ void HardwareBridge::run() noexcept
                             std::lock_guard lock(mutex_);
                             const auto& identity = feedback_.identity;
                             const Id requirements = CanInhibit | TimedEstimate | IntegratedDemo | Recovered;
-                            enableDemo = !ready_ && identity && identity->firmware == (exhibitFeedback() ? exhibitFirmwareVersion : firmwareVersion) &&
+                            enableDemo = !ready_ && identity && compatibleFirmware(*identity) &&
                                 identity->device == (mockTimedFeedback() ? Device::Virtual : Device::Esp32Wroom32E) &&
                                 (mockTimedFeedback() || (identity->flags & PwmBuild)) &&
                                 bool(identity->flags & ExhibitDemo) == exhibitFeedback() &&
@@ -527,6 +551,7 @@ void HardwareBridge::run() noexcept
                         {
                             Message enable{Type::EnableDemo, boot, session};
                             if (armSync) enable.flags = ArmInitialSync;
+                            if (serialMeasuredFollow()) enable.flags |= ArmMeasuredFollow;
                             send(enable);
                         }
                         lastPing = now;
@@ -578,6 +603,14 @@ void HardwareBridge::run() noexcept
                     for (auto &[id, p] : pending)
                     {
                         auto elapsed = now - p.sent;
+                        // After ACK the per-send deadline is no longer the motion deadline.
+                        if (p.request.source == Source::MeasuredFollow &&
+                            (!p.authorization.current->load() || (!p.acked && !p.authorization.valid())))
+                        {
+                            std::osyncstream(std::cerr) << "[model] measured command authority revoked in flight\n";
+                            requestInhibit();
+                            break;
+                        }
                         if (elapsed > 6500 || (!p.acked && elapsed > 600))
                         {
                             if (!feedbackEnabled_)
@@ -599,8 +632,7 @@ void HardwareBridge::run() noexcept
                             }
                             if (!cancelled)
                             {
-                                send(p.request);
-                                p.retried = true;
+                                if (send(p.request, p.authorization)) p.retried = true;
                             }
                         }
                         awaitingAck |= !p.acked;
@@ -627,7 +659,7 @@ void HardwareBridge::run() noexcept
                             if (++sequence == 0)
                                 throw std::runtime_error("request sequence exhausted");
                             Message m{Type::Command, boot, session, sequence, req->cmd, req->source};
-                            pending.emplace(sequence, Pending{m, clockMs(), false, false, req->ticket});
+                            pending.emplace(sequence, Pending{m, clockMs(), false, false, req->ticket, false, req->authorization});
                             if (!send(m, req->authorization))
                             {
                                 pending.erase(sequence);

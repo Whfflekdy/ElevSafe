@@ -2,6 +2,7 @@
 #include "feedback_door.h"
 #include "exhibit_door_cycle.h"
 #include "exhibit_initial_sync.h"
+#include "exhibit_measured_follow.h"
 #include "model_diagnostics.h"
 #include "virtual_transport.h"
 #include "../../firmware/boards/esp32_devkitc/main/board_logic.h"
@@ -1003,11 +1004,11 @@ void bridgeProtection()
             feedback.identity->id > first;
     }), "managed shutdown gets a fresh INHIBIT response even while already inhibited");
 }
-enum class Scenario { Replace, HoldFailure, Shutdown, BadReply, LinkLoss, Reboot, Diagnostic, Legacy, OldExhibit };
+enum class Scenario { Replace, HoldFailure, Shutdown, BadReply, LinkLoss, Reboot, Diagnostic, Legacy, OldExhibit, Serial202, SerialFollow };
 struct WireCounts
 {
     std::atomic<unsigned> close{}, hold{}, command{}, late{}, lateRead{}, inhibit{}, replies{}, opens{}, closes{};
-    std::atomic<bool> injectLate{};
+    std::atomic<bool> injectLate{}, armedFollow{};
     std::atomic<Id> oldSession{}, oldCommand{};
 };
 class CompoundLink final : public Transport
@@ -1028,7 +1029,7 @@ public:
         if (m.type == Type::Hello || m.type == Type::Ping)
         {
             Message status{Type::Status, m.boot, m.session};
-            if (scenario_ == Scenario::OldExhibit) identify(status);
+            if (scenario_ == Scenario::OldExhibit || serial()) identify(status);
             if (scenario_ == Scenario::Reboot)
             {
                 status.state = State::Fault;
@@ -1051,8 +1052,14 @@ public:
             if (scenario_ == Scenario::Diagnostic) identity.flags |= OutputAllowed;
             queue(identity);
         }
+        if (m.type == Type::EnableDemo && serial())
+        {
+            counts_.armedFollow = (m.flags & ArmMeasuredFollow) != 0;
+            enabled_ = true;
+        }
         if (m.type == Type::Command)
         {
+            if (scenario_ == Scenario::SerialFollow) check(m.source == Source::MeasuredFollow, "physical follow uses distinct wire source");
             ++counts_.command;
             auto response = m;
             response.type = Type::Ack;
@@ -1119,11 +1126,24 @@ private:
         m.closed = !(m.flags & TimedEstimate) && m.state == State::Closed;
         replies_.push_back(m);
     }
+    bool serial() const { return scenario_ == Scenario::Serial202 || scenario_ == Scenario::SerialFollow; }
     void identify(Message& m) const
     {
         m.device = scenario_ == Scenario::Diagnostic ? Device::NucleoG474RE : Device::Virtual;
         m.firmware = firmwareVersion;
         m.flags = CanInhibit | (scenario_ == Scenario::Diagnostic ? PwmBuild : 0u);
+        if (serial())
+        {
+            m.device = Device::Esp32Wroom32E;
+            m.firmware = scenario_ == Scenario::SerialFollow ? measuredFollowFirmwareVersion : exhibitFirmwareVersion;
+            m.flags = CanInhibit | PwmBuild | TimedEstimate | IntegratedDemo | ExhibitDemo | Recovered;
+            if (scenario_ == Scenario::SerialFollow) m.flags |= CanMeasuredFollow;
+            if (m.type != Type::Inhibited)
+            {
+                m.state = State::Closed;
+                if (enabled_) m.flags |= MotionReady | OutputAllowed;
+            }
+        }
         if (scenario_ == Scenario::OldExhibit)
         {
             m.firmware = 0x000201;
@@ -1149,6 +1169,7 @@ private:
     std::deque<Message> replies_;
     std::optional<Message> original_;
     Id firstInhibit_{};
+    bool enabled_{};
 };
 
 void compoundProtection()
@@ -1700,6 +1721,192 @@ void bridge()
     check(full, "bounded queue");
 }
 } // namespace
+void measuredFollowSerialBridge()
+{
+    using Mode = HardwareBridge::FeedbackMode;
+    using Clock = elevsafe::DoorSimulation::Clock;
+    using namespace std::chrono;
+    WireCounts oldCounts;
+    HardwareBridge incompatible(std::make_unique<CompoundLink>(Scenario::Serial202, oldCounts),
+        Mode::ExhibitSerial, true, false, true);
+    check(eventually([&] { return incompatible.incompatibleMeasuredFollow(); }), "old Exhibit identity cannot enable follow");
+    check(!incompatible.ready() && oldCounts.command == 0 && !oldCounts.armedFollow, "old device stays unarmed");
+
+    const auto authority = std::make_shared<std::atomic_bool>(true);
+    for (const auto scenario : {Scenario::Serial202, Scenario::SerialFollow})
+    {
+        WireCounts counts;
+        HardwareBridge baseline(std::make_unique<CompoundLink>(scenario, counts), Mode::ExhibitSerial, true);
+        check(baseline.waitReady(seconds(2)) && !counts.armedFollow, "independent mode supports both firmware versions");
+        check(!baseline.submitFeedback(Command::Open, Source::MeasuredFollow, {},
+            {authority, Clock::now() + seconds(1), true}), "independent mode cannot submit the follow source");
+    }
+
+    WireCounts counts;
+    HardwareBridge follow(std::make_unique<CompoundLink>(Scenario::SerialFollow, counts),
+        Mode::ExhibitSerial, true, false, true);
+    check(follow.waitReady(seconds(2)) && counts.armedFollow, "new Serial fixture accepts explicit follow enable");
+    check(!follow.submitFeedback(Command::Open, Source::Auto, {}, {authority, Clock::now() + seconds(1), true}),
+          "ordinary AUTO cannot borrow follow permission");
+    check(!follow.submit(Command::Open, Source::MeasuredFollow), "legacy queue cannot accept a measured command");
+    check(!follow.submitFeedback(Command::Open, Source::MeasuredFollow, {},
+        {authority, Clock::now(), true}) && counts.command == 0, "invalid lease cannot queue");
+    check(follow.submitFeedback(Command::Open, Source::MeasuredFollow, {},
+        {authority, Clock::now() + seconds(1), true}).has_value(), "valid lease queues follow");
+    check(eventually([&] { return counts.command == 1; }), "follow entered wire");
+    authority->store(false);
+    check(eventually([&] { return follow.drainFeedback().inhibit == HardwareBridge::InhibitState::Confirmed; }),
+          "revoking an in-flight command confirms INHIBIT");
+    check(counts.command == 1, "revoked command is not retried");
+}
+
+void measuredFollowSerial()
+{
+    std::vector<Message> rows;
+    Controller board(9, {.integratedDemo = true, .estimatedTravel = 300,
+        .exhibitDemo = true, .estimatedCloseTravel = 300, .measuredFollow = true},
+        [](void* ctx, const Message& m) { static_cast<std::vector<Message>*>(ctx)->push_back(m); },
+        &rows, false, Device::Esp32Wroom32E, true);
+    const auto roundTrip = [](const Message& m) {
+        const auto line = encode(m);
+        return decode(line.view().substr(0, line.size - 1));
+    };
+    const auto send = [&](Millis now, Message m) {
+        const auto decoded = roundTrip(m);
+        check(decoded.has_value(), "new and legacy Serial frames round trip");
+        board.receive(now, *decoded);
+    };
+    board.sample(0, {});
+    board.sample(30, {});
+    send(31, {Type::Hello, 9, 1});
+    send(32, {Type::Identify, 9, 1});
+    auto identity = roundTrip(rows.back());
+    check(identity && identity->firmware == measuredFollowFirmwareVersion &&
+          (identity->flags & CanMeasuredFollow) && !(identity->flags & MotionReady), "new capability is not readiness");
+    auto wrong = *identity;
+    wrong.firmware = exhibitFirmwareVersion;
+    check(!roundTrip(wrong), "capability requires matching firmware");
+    check(board.declareInitialPosition(Drive::Close), "explicit physical CLOSED");
+    send(33, {Type::EnableDemo, 9, 1});
+    send(34, {Type::Command, 9, 1, 1, Command::Open, Source::MeasuredFollow});
+    check(board.output().drive == Drive::Off && rows.back().reason == Reason::Blocked, "ordinary mode cannot follow");
+    send(35, {Type::Inhibit, 9, 1, 2});
+    check(board.declareInitialPosition(Drive::Close), "redeclare after INHIBIT");
+    Message enable{Type::EnableDemo, 9, 1};
+    enable.flags = ArmInitialSync | ArmMeasuredFollow;
+    send(36, enable);
+    send(37, {Type::Command, 9, 2, 3, Command::Open, Source::MeasuredFollow});
+    check(board.output().drive == Drive::Off, "wrong Serial session rejected");
+    send(38, {Type::Command, 9, 1, 3, Command::Open, Source::Auto});
+    check(board.output().drive == Drive::Off && rows.back().reason == Reason::Blocked, "AUTO OPEN remains blocked");
+    send(39, {Type::Command, 9, 1, 4, Command::Hold, Source::MeasuredFollow});
+    check(board.output().drive == Drive::Off && rows.back().reason == Reason::Blocked, "follow does not accept HOLD");
+    send(40, {Type::Command, 9, 1, 5, Command::Open, Source::InitialSync});
+    board.timedDriveApplied(40, Drive::Open, false);
+    board.timedDriveApplied(340, Drive::Open, true);
+    const auto reach = [&](Millis now, Id id, Command cmd, Drive drive, State endpoint) {
+        const Message move{Type::Command, 9, 1, id, cmd, Source::MeasuredFollow};
+        send(now, move);
+        const auto starts = board.starts();
+        send(now + 1, move);
+        check(board.starts() == starts, "duplicate request cannot restart measured motion");
+        board.timedDriveApplied(now + 1, drive, false);
+        board.timedDriveApplied(now + 301, drive, true);
+        check(std::any_of(rows.begin(), rows.end(), [&](const Message& m) {
+            return m.id == id && m.type == Type::Estimated && m.source == Source::MeasuredFollow && m.state == endpoint;
+        }), "measured command reaches timed endpoint with matching source and ID");
+    };
+    reach(350, 6, Command::Close, Drive::Close, State::Closed);
+    reach(660, 7, Command::Open, Drive::Open, State::Open);
+    send(970, {Type::Command, 9, 1, 8, Command::Close, Source::MeasuredFollow});
+    send(971, {Type::Inhibit, 9, 1, 9});
+    check(rows.back().type == Type::Inhibited && board.output().drive == Drive::Off, "INHIBIT cuts measured motion");
+    check(board.declareInitialPosition(Drive::Close), "new declaration does not grant follow");
+    send(972, {Type::EnableDemo, 9, 1});
+    send(973, {Type::Command, 9, 1, 10, Command::Open, Source::MeasuredFollow});
+    check(board.output().drive == Drive::Off, "previous arm cannot leak across INHIBIT");
+}
+
+void measuredFollowVirtual()
+{
+    using Follow = ExhibitMeasuredFollow;
+    using Door = Follow::Door;
+    using Mode = HardwareBridge::FeedbackMode;
+    using namespace std::chrono;
+    auto link = [] { return std::make_unique<VirtualTransport>(Settings{
+        .integratedDemo = true, .estimatedTravel = 300, .exhibitDemo = true,
+        .estimatedCloseTravel = 300}, true); };
+    HardwareBridge baseline(link(), Mode::ExhibitVirtual, false, true);
+    HardwareBridge bridge(link(), Mode::ExhibitVirtual, false, true, true);
+    check(baseline.waitReady(seconds(2)) && bridge.waitReady(seconds(2)), "virtual device readiness");
+    auto current = std::make_shared<std::atomic_bool>(true);
+    HardwareBridge::Authorization explicitFollow{current, Door::Clock::now() + seconds(2), true};
+    check(!baseline.submitFeedback(Command::Open, Source::Auto, {}, explicitFollow),
+          "baseline blocks experimental authorization");
+    check(!bridge.submitFeedback(Command::Open, Source::Auto, {}), "experimental bridge still blocks ordinary AUTO OPEN");
+    FeedbackDoor door(bridge);
+    const auto path = std::filesystem::temp_directory_path() /
+        ("elevsafe-follow-" + std::to_string(Door::Clock::now().time_since_epoch().count()));
+    struct Remove { std::filesystem::path path; ~Remove() { std::error_code e; std::filesystem::remove(path, e); } } remove{path};
+    std::uint64_t epoch = 0;
+    Follow follow;
+    auto read = [&](Follow& receiver, bool replay = true) {
+        const auto now = Door::Clock::now();
+        return receiver.authorization(path, replay, epoch, now, now);
+    };
+    check(!read(follow), "missing lease blocks follow");
+    const auto renew = [&] {
+        const auto issued = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        std::ofstream(path) << "32 " << issued << ' ' << issued + 1500 << '\n';
+    };
+    renew();
+    check(!read(follow, false), "unapproved Radar session cannot claim epoch");
+    auto permission = read(follow);
+    check(permission && permission->valid(), "approved Radar session claims epoch");
+    Follow subsequent;
+    check(!read(subsequent), "previous epoch cannot authorize another connection");
+    follow.observe(Follow::RadarState::OPENING);
+    check(!follow.target(Door::State::Closed), "direction is display only");
+    for (int i = 0; i < 2; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(!follow.target(Door::State::Closed), "wait for consecutive observed endpoint");
+    follow.observe(Follow::RadarState::OPEN);
+    check(follow.target(Door::State::Closed) == Door::Command::Open &&
+          !follow.target(Door::State::Closing), "OPEN target but no automatic reversal");
+    const auto reach = [&](Door::Command command, Door::State target) {
+        door.poll(Door::Clock::now());
+        renew();
+        auto authorization = read(follow);
+        check(authorization && door.applyMeasuredFollow(command, *authorization), "measured command queued");
+        const auto ticket = *door.ticket();
+        check(eventually([&] { door.poll(Door::Clock::now()); return door.estimated(ticket); }),
+              "VirtualTransport returned TARGET_ESTIMATED");
+        check(door.state() == target, "virtual controller reached target");
+    };
+    reach(Door::Command::Open, Door::State::Open);
+    reach(Door::Command::Close, Door::State::Closed);
+    reach(Door::Command::Open, Door::State::Open);
+    follow.observe(Follow::RadarState::UNKNOWN);
+    check(!follow.target(Door::State::Closed), "UNKNOWN discards candidate");
+    follow.revoke();
+    check(!permission->valid(), "revocation invalidates queued authority");
+
+    ExhibitDoorCycle cycle;
+    const auto now = Door::Clock::now();
+    cycle.remoteApplied(Door::Command::Hold);
+    check(cycle.blocksMeasuredFollow(), "remote HOLD survives owner release");
+    cycle.remoteApplied(Door::Command::Open);
+    check(!cycle.closeDue(now, true, true, false) &&
+          !cycle.closeDue(now + Door::openHoldDuration + seconds(1), true, true, false),
+          "measured mode disables normal dwell");
+    cycle.observeSafety(true, false);
+    cycle.observeSafety(false, false);
+    check(cycle.safetyHold() && cycle.blocksMeasuredFollow() &&
+          !cycle.closeDue(now, true, true, false), "C NONE cannot clear safety HOLD");
+    cycle.observeSafety(false, true);
+    check(cycle.closeDue(now, true, true, false) && cycle.blocksMeasuredFollow(),
+          "C CLOSE stays active with measured policy enabled");
+}
+
 int main()
 {
     try
@@ -1717,6 +1924,9 @@ int main()
         exhibitSyncProtocol();
         exhibitPhysicalTakeover();
         exhibitReplayDeclaration();
+        measuredFollowVirtual();
+        measuredFollowSerial();
+        measuredFollowSerialBridge();
         exhibitDwell();
         integratedBridge();
         timedBenchDiagnostic();

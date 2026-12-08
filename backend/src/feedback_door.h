@@ -168,6 +168,17 @@ namespace elevsafe::model
         std::optional<Door::Command> takeAppliedCommand() { return std::exchange(applied_, {}); }
         std::uint64_t revision() const { return revision_; }
 
+        bool busyForMeasuredFollow() const
+        {
+            return active_ && (active_->command != Door::Command::Hold || !active_->estimateReceived);
+        }
+        bool applyMeasuredFollow(Door::Command command, HardwareBridge::Authorization authorization)
+        {
+            if (busyForMeasuredFollow() || !authorization.valid()) return false;
+            authorization.measuredFollow = true;
+            return submit(command, Mode::Auto,
+                bridge_.serialMeasuredFollow() ? Source::MeasuredFollow : Source::Auto, std::move(authorization));
+        }
         bool endRadar(bool prepareReplay = false)
         {
             bridge_.discardQueued();
@@ -248,7 +259,7 @@ namespace elevsafe::model
             }
             active_ = Active{.ticket = *ticket, .command = command, .mode = mode, .syncing = sync};
             std::osyncstream(std::cerr) << "[model-feedback] PENDING ticket=" << *ticket
-                << " command=" << Door::name(command) << '\n';
+                << " command=" << Door::name(command) << " source=" << static_cast<int>(source) << '\n';
             return true;
         }
         void fail(const char* reason, bool invalidate = true)

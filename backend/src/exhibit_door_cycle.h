@@ -42,6 +42,10 @@ namespace elevsafe::model
         }
 
         bool safetyHold() const { return safetyHold_; }
+        bool blocksMeasuredFollow() const
+        {
+            return safetyCycle_ || physicalOpen_ || physicalHold_ || remoteHold_ || backendHold_;
+        }
 
         bool blocksBackendCommand(Door::Command command) const
         {
@@ -107,11 +111,11 @@ namespace elevsafe::model
             applied(command);
         }
 
-        bool closeDue(Door::Time now, bool openAndFresh, bool closeObservationReady = true)
+        bool closeDue(Door::Time now, bool openAndFresh, bool closeObservationReady = true, bool normalDwell = true)
         {
             if (safetyCycle_)
                 return cClose_ && openAndFresh && closeObservationReady && !blocks(Door::Command::Close);
-            if (!cycleOpen_ || !openAndFresh || remoteHold_ || backendHold_ || physicalHold_)
+            if (!normalDwell || !cycleOpen_ || !openAndFresh || remoteHold_ || backendHold_ || physicalHold_)
             {
                 deadline_.reset();
                 return false;

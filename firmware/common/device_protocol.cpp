@@ -8,7 +8,7 @@ namespace
 {
 constexpr const char *types[]{"HELLO", "COMMAND", "ACK", "DONE", "STATUS", "EVENT", "FAULT", "PING", "RECOVER", "IDENTIFY", "IDENTITY", "INHIBIT", "INHIBITED", "ENABLE_DEMO", "APPLIED", "ESTIMATED", "BUTTON"};
 constexpr const char *commands[]{"NONE", "OPEN", "CLOSE", "HOLD"};
-constexpr const char *sources[]{"NONE", "LOCAL", "REMOTE", "AUTO", "INIT_SYNC", "INIT_SYNC_FAST"};
+constexpr const char *sources[]{"NONE", "LOCAL", "REMOTE", "AUTO", "INIT_SYNC", "INIT_SYNC_FAST", "MEASURED_FOLLOW"};
 constexpr const char *states[]{"UNKNOWN", "OPEN", "CLOSED", "OPENING", "CLOSING", "HELD", "STOPPED", "FAULT"};
 constexpr const char *reasons[]{"NONE",    "INVALID",   "UNSYNCED", "STALE",   "CONFLICT", "LIMIT_CONFLICT",
                                 "TIMEOUT", "LINK_LOST", "STOP",     "BLOCKED", "CANCELLED"};
@@ -201,7 +201,7 @@ std::optional<Message> decode(std::string_view input)
             break;
         }
         case 15: ok = c.number(m.firmware) && m.firmware <= 0xffffff; break;
-        case 16: ok = c.number(m.flags) && m.flags <= (ArmInitialSync | ExhibitDemo | IntegratedDemo | TimedEstimate | 63u); break;
+        case 16: ok = c.number(m.flags) && (m.flags & ~(ArmMeasuredFollow | CanMeasuredFollow | ArmInitialSync | ExhibitDemo | IntegratedDemo | TimedEstimate | 63u)) == 0; break;
         }
         if (!ok)
             return {};
@@ -213,7 +213,10 @@ std::optional<Message> decode(std::string_view input)
     if (!c.input.empty() || seen != (version == 2 ? 0x1ffffu : 0x3fffu) ||
         (m.type >= Type::Identify || (m.type == Type::Status && timed)) != (version == 2))
         return {};
-    if ((m.flags & ArmInitialSync) && (m.type != Type::EnableDemo || m.flags != ArmInitialSync)) return {};
+    constexpr Id armFlags = ArmInitialSync | ArmMeasuredFollow;
+    if ((m.flags & armFlags) && (m.type != Type::EnableDemo || (m.flags & ~armFlags))) return {};
+    if ((m.flags & CanMeasuredFollow) && (!(m.flags & ExhibitDemo) || m.device != Device::Esp32Wroom32E ||
+        m.firmware != measuredFollowFirmwareVersion)) return {};
     if ((m.flags & IntegratedDemo) && !timed) return {};
     if ((m.flags & ExhibitDemo) && !(m.flags & IntegratedDemo)) return {};
     if (timed && ((m.type != Type::Status && m.type != Type::Identity && m.type != Type::Inhibited) ||

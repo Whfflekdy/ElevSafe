@@ -21,6 +21,7 @@ struct Settings
     bool exhibitDemo{};
     Millis estimatedCloseTravel{}; // Nonzero for the exhibit profile.
     Millis syncOpenTravel{}, syncCloseTravel{}; // Zero keeps the normal speed.
+    bool measuredFollow{};
 };
 struct Output
 {
@@ -71,9 +72,10 @@ class Controller
     Message identity(Type type, Id id) const;
     void reportDemo(Type, const Message& request);
     bool demoCapable() const;
+    bool measuredFollowCapable() const;
     bool timed() const { return settings_.estimatedTravel != 0; }
     Id boot_, session_{}, highest_{}, lastInhibit_{}, buttonSequence_{};
-    bool syncEnabled_{};
+    bool syncEnabled_{}, measuredFollowEnabled_{};
     Millis selectedDuration_{};
     bool demoEnabled_{}, buttonsReleased_{}, driveReported_{};
     Device device_;
