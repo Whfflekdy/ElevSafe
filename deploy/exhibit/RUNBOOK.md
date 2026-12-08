@@ -292,6 +292,8 @@ Windows 가상 시험에서는 다음 명령으로 실제 Radar Emulator를 실�
 .\Start-ElevSafe.ps1 -Virtual -MeasuredDoorFollow -Preplay
 ~~~
 
+Preplay에서 사용하는 Radar Emulator 소스는 `jin-1031/sg-radar-tools`의 `d6dddcd7e7e7a2912419b10f3ba8eff462d0c29b`입니다. fork main의 병합 커밋 `397d22ea429470c690d3909d855bf77e2fe38d56`도 같은 소스 트리입니다.
+
 실행기 옆에 UTF-8 `scene-starts.json`을 둡니다. 아래 예시의 해시와 위치는 검증할 자료에 맞게 입력합니다. 키는 Emulator가 선택한 recordings 기준 상대 경로입니다.
 
 ~~~json
@@ -322,7 +324,10 @@ Windows 가상 시험에서는 다음 명령으로 실제 Radar Emulator를 실�
 1. 실제 문이 완전히 닫혀 있고 관리자가 제어권을 해제한 상태에서 첫 장면을 선택합니다. Backend 연결 뒤 두 버튼을 함께 약 3초 눌렀다 놓아 최초 CLOSED를 선언합니다.
 2. 런처가 등록된 PCR·cfg·배경 맵의 해시를 확인하면 재생이 대기합니다. Backend가 필요한 경우 문을 OPEN 또는 CLOSED로 이동시킵니다. `Device estimated`가 뜨면 눈으로 실제 위치를 확인하세요. 목표 도달은 PWM과 시간에 따른 추정입니다.
 3. 두 버튼을 모두 놓은 상태에서 다시 OPEN·CLOSE를 함께 1초 이상 눌렀다 놓으면 그 선택의 첫 프레임부터 재생합니다. 최초 선언, 이동 중 누른 버튼, 이전 장면의 입력은 재생 승인이 될 수 없습니다.
-4. 다음 장면을 선택하면 이전 재생 권한이 끝납니다. 정지한 끝점과 INHIBIT 응답이 확인된 경우 같은 보드에서 짧은 시간 동안 그 끝점을 인계받아 다음 목표로 정렬합니다. 같은 프로필은 Backend를 유지하고, 다른 프로필은 최종 INHIBIT 확인과 COM 해제 후 교체합니다.
+4. 다음 장면을 선택하면 이전 재생 권한이 끝납니다. 정지한 끝점과 INHIBIT 응답이 확인된 경우 같은 보드에서 최초 INHIBIT 후 15초 이내에 그 끝점을 인계받아 다음 목표로 정렬합니다. 같은 프로필은 Backend를 유지하고, 다른 프로필은 최종 INHIBIT 확인과 COM 해제 후 교체합니다.
 5. 정렬 도중 중단, 보드 재부팅·단절 또는 위치 인계 만료로 위치를 신뢰할 수 없으면 재생은 대기합니다. 이때만 실제 닫힌 위치를 확인하고 최초 선언 절차로 복구하세요. 구동 중 실제 위치가 표시와 다르면 시작 버튼을 누르지 말고 서보 어댑터를 분리하세요. 정상 종료는 Ctrl+C입니다.
+
+실제 장면 설정은 팀 시연 폴더에서 관리합니다. B의 UNKNOWN이나 팀이 정한 시연용 시작 위치만으로 촬영 당시 위치를 확인할 수는 없습니다.
+기존 독립 시연으로 복구할 때는 서보 전원을 분리한 뒤 보관한 0x000203 이미지와 같은 버전의 Backend·런처 패키지로 함께 복구하세요. 부트로더·파티션·앱 검증과 USB 단독 IDENTITY 확인은 [보드 가이드](../../firmware/boards/esp32_devkitc/README.md)를 따릅니다. 복구 후에는 `-Preplay`를 생략합니다.
 
 촬영 시작 위치를 확인한 OPEN/CLOSED 항목만 위 JSON 형식으로 등록하세요. 실물 모드는 `purpose: "virtual test fixture"`로 표시한 가상 시험 자료를 거부합니다. OPENING/CLOSING만으로는 출발 끝점을 결정할 수 없습니다.
