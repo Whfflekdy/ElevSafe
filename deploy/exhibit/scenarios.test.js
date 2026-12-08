@@ -205,3 +205,15 @@ test('lease replacement fails closed on persistent, expired or unrelated errors'
   }, 'win32'), locked);
   assert.equal(attempts, 1);
 });
+
+test('only a newer explicit GUI selection or replay can explain readiness loss', () => {
+  const { explicitTransition } = require('./scenario-runner');
+  const selected = { selected: 'r05/a.pcr', epoch: '11', selectionEpoch: '11', phase: 'waiting' };
+  assert.ok(explicitTransition('10', selected));
+  assert.ok(explicitTransition('10', { ...selected, phase: 'cutting' }));
+  for (const other of [
+    { selectionEpoch: '10' }, { selectionEpoch: undefined }, { selected: '' },
+    { epoch: '10', selectionEpoch: '10' }, { epoch: '9', selectionEpoch: '9' },
+    { phase: 'completed' }, { phase: 'streaming' },
+  ]) assert.equal(explicitTransition('10', { ...selected, ...other }), false);
+});

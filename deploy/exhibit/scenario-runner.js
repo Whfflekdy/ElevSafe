@@ -115,6 +115,11 @@ function preparation(backend, scenario, state) {
   return 'wait';
 }
 
+function explicitTransition(previous, current) {
+  return !!current.selected && current.selectionEpoch === current.epoch &&
+    BigInt(current.epoch) > BigInt(previous) && ['waiting', 'cutting'].includes(current.phase);
+}
+
 async function requestWithRetry(route, method, send, log = console.warn) {
   const signal = AbortSignal.timeout(700);
   const backoff = [25, 50, 100, 200];
@@ -246,7 +251,7 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
           try { scenario = await resolveScenario(state.selected); }
           catch (error) { console.error(error.message); }
           if (backend && scenario?.profile === backend.profile && radarSession && previous &&
-              state.selectionEpoch === epoch && BigInt(epoch) > BigInt(previous)) {
+              explicitTransition(previous, state)) {
             const file = backend.stopFile + '.transition';
             const expires = Date.now() + 1000;
             try {
@@ -298,8 +303,7 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
           if (!backend.ready) {
             await clearFollowLease();
             const latest = await readSelection();
-            if (!backend.deviceLost && latest.selected && latest.selectionEpoch === latest.epoch &&
-                BigInt(latest.epoch) > BigInt(epoch) && ['waiting', 'cutting'].includes(latest.phase)) continue;
+            if (!backend.deviceLost && explicitTransition(epoch, latest)) continue;
             throw Error('Hardware readiness was lost during playback.');
           }
           const issued = Date.now();
@@ -345,4 +349,4 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
 if (require.main === module) {
   main(__dirname, { virtual: process.argv.includes("--virtual"), measuredDoorFollow: process.argv.includes("--measured-door-follow") }).catch(error => { console.error('[exhibit] ' + error.message); process.exitCode = 1; });
 }
-module.exports = { requestWithRetry, replaceFollowLease, main, monitor, stopBackend, portReleased, preparation };
+module.exports = { explicitTransition, requestWithRetry, replaceFollowLease, main, monitor, stopBackend, portReleased, preparation };
