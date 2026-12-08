@@ -156,11 +156,11 @@ public:
                 if (o.safety != elevsafe::Safety::NORMAL && danger_display_grace_s_ > grace) grace = danger_display_grace_s_;
                 if (keep_danger) {
                     o.visible = true;
-                    o.display_alpha = 0.3f;   // 점선(LOST) 최저 농도로 계속 표시
+                    o.display_alpha = 0.6f;   // 점선(LOST) 최저 농도로 계속 표시
                 } else {
                     o.visible = (o.time_since_update_s <= grace);
                     const double ratio = (grace > 0) ? (o.time_since_update_s / grace) : 1.0;
-                    o.display_alpha = o.visible ? static_cast<float>(1.0 - 0.7 * ratio) : 0.0f;
+                    o.display_alpha = o.visible ? static_cast<float>(1.0 - 0.4 * ratio) : 0.0f;
                 }
             }
             r.tracks.push_back(o);
