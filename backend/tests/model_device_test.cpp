@@ -995,6 +995,13 @@ void bridgeProtection()
     check(!bridge.submitFeedback(Command::Close, Source::Local), "protection fences ingress");
     check(eventually([&]{ return bridge.drainFeedback().inhibit == HardwareBridge::InhibitState::Confirmed; }),
           "worker confirmation");
+    const auto first = bridge.drainFeedback().identity->id;
+    bridge.requestInhibit(true);
+    check(eventually([&]{
+        const auto feedback = bridge.drainFeedback();
+        return feedback.inhibit == HardwareBridge::InhibitState::Confirmed && feedback.identity &&
+            feedback.identity->id > first;
+    }), "managed shutdown gets a fresh INHIBIT response even while already inhibited");
 }
 enum class Scenario { Replace, HoldFailure, Shutdown, BadReply, LinkLoss, Reboot, Diagnostic, Legacy, OldExhibit };
 struct WireCounts
@@ -1461,6 +1468,22 @@ void exhibitInitialSync()
           "observed CLOSED at the declared endpoint needs no motion");
     closed.observe(R::OPENING);
     check(!next(closed, D::State::Closed), "a completed replay cannot resync");
+
+    Sync managed(true, false, true);
+    managed.observe(R::CLOSED);
+    managed.observe(R::OPENING);
+    check(!next(managed, D::State::Closed), "managed replay ignores an unconfirmed opening");
+    managed.observe(R::CLOSING);
+    check(!next(managed, D::State::Closed), "managed replay ignores a reversal without an endpoint");
+    managed.observe(R::CLOSED);
+    check(!next(managed, D::State::Closed) && managed.phase() == Sync::Phase::Complete,
+          "return to CLOSED after a provisional movement never actuates");
+    Sync confirmed(true, false, true);
+    confirmed.observe(R::OPENING);
+    confirmed.observe(R::OPEN);
+    const auto managedOpen = next(confirmed, D::State::Closed);
+    check(managedOpen && managedOpen->command == D::Command::Open && managedOpen->fast,
+          "managed replay uses the fast profile for a confirmed endpoint");
 
     Sync opening(true);
     for (int i = 0; i < 4; ++i) opening.observe(R::OPEN);

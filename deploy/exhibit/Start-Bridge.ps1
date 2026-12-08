@@ -1,4 +1,4 @@
-[CmdletBinding(DefaultParameterSetName = 'Local')]
+[CmdletBinding(DefaultParameterSetName = 'Auto')]
 param(
     [Parameter(ParameterSetName = 'Local', Mandatory)][switch]$Local,
     [Parameter(ParameterSetName = 'School', Mandatory)][switch]$School,
@@ -25,24 +25,45 @@ if ($LASTEXITCODE -ne 0 -or $version -notmatch '^v(\d+)\.' -or [int]$Matches[1] 
     throw 'Node.js 20 or newer is required.'
 }
 $scriptPath = Join-Path $root 'deploy/bridge/bridge.js'
-if ($RemoteControl) {
-    $url = $null
-    $schemes = if ($env:CONTROL_ALLOW_INSECURE_DEMO -ceq '1') { @('wss', 'ws') } else { @('wss') }
-    if (![uri]::TryCreate($env:CONTROL_REMOTE_URL, [UriKind]::Absolute, [ref]$url) -or
-        $url.Scheme -notin $schemes -or $url.AbsolutePath -cne '/control-link' -or
-        $url.UserInfo -or $url.Query -or $url.Fragment -or
-        $env:CONTROL_BRIDGE_TOKEN -cnotmatch '^[A-Za-z0-9_-]{32,256}$' -or
-        $env:CONTROL_LOCAL_TOKEN -cnotmatch '^[A-Za-z0-9_-]{32,256}$' -or
-        $env:CONTROL_BRIDGE_TOKEN -ceq $env:CONTROL_LOCAL_TOKEN) {
-        throw 'Supply a provisioned /control-link endpoint and distinct Bridge and loopback control tokens.'
+$auto = $PSCmdlet.ParameterSetName -eq 'Auto'
+if ($auto) {
+    try {
+        $settings = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'config.local.json') | ConvertFrom-Json
+        $endpoint = [uri]$settings.ingestEndpoint
+    } catch { throw 'Cannot read local Bridge settings.' }
+    if (!$endpoint.IsAbsoluteUri -or $endpoint.Scheme -notin @('ws', 'wss') -or
+        $endpoint.AbsolutePath -cne '/ingest' -or $endpoint.UserInfo -or $endpoint.Query -or
+        $endpoint.Fragment -or $settings.ingestKey -isnot [string] -or !$settings.ingestKey) {
+        throw 'Set the approved ingest endpoint and ingest key in config.local.json.'
     }
+    $RemoteControl = $settings.remoteControl -eq $true
 }
 
 $previous = @{}
-foreach ($name in 'LOCAL_URL','REMOTE_URL','CONTROL_LOCAL_URL','CONTROL_ENABLED') {
+foreach ($name in 'LOCAL_URL','REMOTE_URL','CONTROL_LOCAL_URL','CONTROL_ENABLED',
+    'CONTROL_LOCAL_TOKEN','CONTROL_BRIDGE_TOKEN','CONTROL_REMOTE_URL','CONTROL_ALLOW_INSECURE_DEMO') {
     $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
+    if ($auto) {
+        $env:REMOTE_URL = $endpoint.AbsoluteUri + '?key=' + [uri]::EscapeDataString($settings.ingestKey)
+        $env:CONTROL_LOCAL_TOKEN = $settings.controlLocalToken
+        $env:CONTROL_BRIDGE_TOKEN = $settings.controlBridgeToken
+        $env:CONTROL_REMOTE_URL = $settings.controlRemoteUrl
+        $env:CONTROL_ALLOW_INSECURE_DEMO = if ($settings.allowInsecureDemo -eq $true) { '1' } else { '0' }
+    }
+    if ($RemoteControl) {
+        $url = $null
+        $schemes = if ($env:CONTROL_ALLOW_INSECURE_DEMO -ceq '1') { @('wss', 'ws') } else { @('wss') }
+        if (![uri]::TryCreate($env:CONTROL_REMOTE_URL, [UriKind]::Absolute, [ref]$url) -or
+            $url.Scheme -notin $schemes -or $url.AbsolutePath -cne '/control-link' -or
+            $url.UserInfo -or $url.Query -or $url.Fragment -or
+            $env:CONTROL_BRIDGE_TOKEN -cnotmatch '^[A-Za-z0-9_-]{32,256}$' -or
+            $env:CONTROL_LOCAL_TOKEN -cnotmatch '^[A-Za-z0-9_-]{32,256}$' -or
+            $env:CONTROL_BRIDGE_TOKEN -ceq $env:CONTROL_LOCAL_TOKEN) {
+            throw 'Supply a provisioned /control-link endpoint and distinct Bridge and loopback control tokens.'
+        }
+    }
     if ($IngestEndpoint) {
         if (!$IngestEndpoint.IsAbsoluteUri -or $IngestEndpoint.Scheme -notin @('ws', 'wss') -or
             $IngestEndpoint.AbsolutePath -cne '/ingest' -or $IngestEndpoint.UserInfo -or

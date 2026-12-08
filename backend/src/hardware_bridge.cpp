@@ -28,9 +28,10 @@ struct Pending
 HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, bool feedback)
     : HardwareBridge(std::move(transport), feedback ? FeedbackMode::Virtual : FeedbackMode::Legacy)
 {}
-HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, FeedbackMode mode, bool initialSync)
+HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, FeedbackMode mode, bool initialSync, bool virtualReplay)
     : transport_(std::move(transport)), mode_(mode), feedbackEnabled_(mode != FeedbackMode::Legacy),
-      initialSync_(initialSync && exhibitFeedback()), thread_(&HardwareBridge::run, this)
+      virtualReplay_(virtualReplay && mode == FeedbackMode::ExhibitVirtual),
+    initialSync_(initialSync && exhibitFeedback()), thread_(&HardwareBridge::run, this)
 {
 }
 HardwareBridge::~HardwareBridge()
@@ -149,9 +150,11 @@ bool HardwareBridge::takeReplayDeclaration()
     return confirmed;
 }
 
-void HardwareBridge::requestInhibit()
+void HardwareBridge::requestInhibit(bool renewConfirmation)
 {
     std::lock_guard lock(mutex_);
+    if (renewConfirmation && feedback_.inhibit == InhibitState::Confirmed)
+        feedback_.inhibit = InhibitState::Idle;
     requestInhibitLocked();
 }
 
@@ -163,6 +166,8 @@ void HardwareBridge::requestInhibitLocked()
         initialSync_ = false;
         replayDeclaration_ = ReplayDeclaration::None;
     }
+    if (ready_ && exhibitFeedback())
+        std::osyncstream(std::cerr) << "[exhibit-launcher] motion_ready=0\n";
     ready_ = false;
     queue_.clear();
     safetyHold_.reset();
@@ -239,6 +244,8 @@ void HardwareBridge::setReady(bool value)
           !(feedback_.identity->flags & TimedEstimate) && (feedback_.identity->flags & CanInhibit) &&
           (ready_ || (feedback_.identity->flags & MotionReady)))));
     if (!ready_) safetyHold_.reset();
+    if (exhibitFeedback() && ready_ != wasReady)
+        std::osyncstream(std::cerr) << "[exhibit-launcher] motion_ready=" << ready_ << '\n';
     if (ready_ && !wasReady && replayDeclaration_ == ReplayDeclaration::Confirmed)
         std::osyncstream(std::cerr) << "[initial-sync] ready for next replay\n";
     cv_.notify_all();
@@ -355,7 +362,11 @@ void HardwareBridge::run() noexcept
                             {
                                 feedback_.identity = m;
                                 feedback_.inhibit = InhibitState::Confirmed;
+                                if (!stopping_ && virtualReplay_ && replayDeclaration_ == ReplayDeclaration::Waiting)
+                                    transport_->redeclareVirtualClosed();
                                 std::osyncstream(std::cerr) << "[model] INHIBIT confirmed id=" << m.id << '\n';
+                                inhibitId = 0;
+                                inhibitRetried = false;
                                 cv_.notify_all();
                             }
                             return;

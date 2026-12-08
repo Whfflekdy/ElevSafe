@@ -733,7 +733,23 @@ try {
 
     $stage='radar.send'
     $clock=[Diagnostics.Stopwatch]::StartNew()
-    $frameCount=if($LostDisplay){78}else{70}
+    # Drain both WebSocket clients during the longer CLOSED-cabin observation.
+    # Otherwise this fixture consumes the server's slow-client queue.
+    $inbox=[Collections.Generic.Queue[object]]::new()
+    $pending=$null; $feedCancel=$null
+    function Begin-LostReceive($token) {
+        $a=[byte[]]::new(65536); $b=[byte[]]::new(65536)
+        @{
+            ABuf=$a; BBuf=$b
+            A=$first.ReceiveAsync([ArraySegment[byte]]::new($a),$token)
+            B=$second.ReceiveAsync([ArraySegment[byte]]::new($b),$token)
+        }
+    }
+    if($LostDisplay) {
+        $feedCancel=[Threading.CancellationTokenSource]::new()
+        $pending=Begin-LostReceive $feedCancel.Token
+    }
+    $frameCount=if($LostDisplay){184}else{70} # CLOSED cabin LOST grace is 5 s.
     for ($i=0; $i -lt $frameCount; $i++) {
         # Intentional 20Hz input pacing, not a socket-error retry or workaround.
         $wait=50*$i-$clock.Elapsed.TotalMilliseconds
@@ -741,16 +757,35 @@ try {
         $count=if($i -lt 60){40}else{0}
         $bytes=Packet ([uint32](100+$i)) $count
         $peer.GetStream().Write($bytes,0,$bytes.Length)
+        if($null -ne $pending -and $pending.A.IsCompleted -and $pending.B.IsCompleted) {
+            $inbox.Enqueue(@{
+                A=(Read-TextResult $pending.A $pending.ABuf)
+                B=(Read-TextResult $pending.B $pending.BBuf)
+            })
+            $pending=Begin-LostReceive $feedCancel.Token
+        }
     }
     $stage='websocket.receive'
     $samples=[Collections.Generic.List[object]]::new(); $sawTrack=$false; $sawLost=$false; $sawEmptyAfterTrack=$false
-    for ($i=0; $i -lt 100; $i++) {
+    $sampleLimit=if($LostDisplay){100}else{40}
+    $lastConfirmedUs=$null; $firstExpiredUs=$null; $lastLostUs=$null
+    for ($i=0; $i -le $sampleLimit; $i++) {
         $cancel=[Threading.CancellationTokenSource]::new(700)
         try {
-            $a=Receive-Text $first $cancel; $b=Receive-Text $second $cancel
+            if ($inbox.Count -gt 0) {
+                $pair=$inbox.Dequeue(); $a=$pair.A; $b=$pair.B
+            } elseif ($null -ne $pending) {
+                $feedCancel.CancelAfter(700)
+                try {
+                    $a=Read-TextResult $pending.A $pending.ABuf
+                    $b=Read-TextResult $pending.B $pending.BBuf
+                } finally { $pending=$null }
+            } else {
+                $a=Receive-Text $first $cancel; $b=Receive-Text $second $cancel
+            }
             if ($a -cne $b) { throw 'Two-client snapshots differ' }
         } catch {
-            if ($cancel.IsCancellationRequested) { break } # Assert no old frames are emitted during input silence.
+            if ($cancel.IsCancellationRequested -or ($null -ne $feedCancel -and $feedCancel.IsCancellationRequested)) { break } # Assert no old frames are emitted during input silence.
             throw
         } finally { $cancel.Dispose() }
         $json=ConvertFrom-Json -InputObject $a
@@ -758,6 +793,7 @@ try {
         if ([Math]::Abs(([DateTime]::UtcNow-[DateTime]::Parse($json.timestamp).ToUniversalTime()).TotalSeconds) -gt 30) { throw 'Fixed/stale wall timestamp' }
         if ($samples.Count -gt 0 -and $json.timestamp_us -le $samples[$samples.Count-1].timestamp_us) { throw 'Non-increasing source time' }
         if ($json.passengers.Count -gt 0) {
+            if ($LostDisplay -and $json.door_state -ne "CLOSED") { throw "LOST fixture did not exercise a CLOSED cabin" }
             if ($json.passengers.Count -ne 1 -or $json.passengers[0].id -ne 1 -or
                 [Math]::Abs($json.passengers[0].x-0.25) -gt 0.01 -or [Math]::Abs($json.passengers[0].y-0.8) -gt 0.01 -or
                 $json.passengers[0].state -ne 'INSIDE' -or $null -ne $json.passengers[0].safety_state) { throw 'C track mapping mismatch' }
@@ -769,15 +805,24 @@ try {
                     throw 'Invalid LOST snapshot'
                 }
                 $sawLost=$true
+                $lastLostUs=$json.timestamp_us
             } else {
                 if ($json.passengers[0].PSObject.Properties['display_alpha']) { throw 'CONFIRMED has alpha' }
                 $sawTrack=$true
+                $lastConfirmedUs=$json.timestamp_us
             }
-        } elseif ($sawTrack -and (-not $LostDisplay -or $sawLost)) { $sawEmptyAfterTrack=$true }
+        } elseif ($sawTrack -and (-not $LostDisplay -or $sawLost)) {
+            $sawEmptyAfterTrack=$true
+            if($null -eq $firstExpiredUs){$firstExpiredUs=$json.timestamp_us}
+        }
         $samples.Add($json)
     }
-    if ($samples.Count -lt 12 -or $samples.Count -gt 40 -or -not $sawTrack -or -not $sawEmptyAfterTrack) { throw 'Missing tracking, empty frame, or rate limit' }
-    if ($LostDisplay -and -not $sawLost) { throw 'No visible LOST between CONFIRMED and expired observation' }
+    if ($samples.Count -lt 12 -or $samples.Count -gt $sampleLimit -or -not $sawTrack -or -not $sawEmptyAfterTrack) {
+        throw "Missing tracking, empty frame, or rate limit (samples=$($samples.Count) confirmed=$sawTrack lost=$sawLost empty=$sawEmptyAfterTrack confirmedUs=$lastConfirmedUs lostUs=$lastLostUs expiredUs=$firstExpiredUs)"
+    }
+    if ($LostDisplay) {
+        if (-not $sawLost) { throw 'No visible LOST between CONFIRMED and expired observation' }
+    }
     $meanUs=($samples[$samples.Count-1].timestamp_us-$samples[0].timestamp_us)/($samples.Count-1)
     if ($meanUs -lt 80000 -or $meanUs -gt 250000) { throw 'Publish interval outside bounded 20Hz fixture expectation' }
     $stage='backend.exit'; $peer.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)
@@ -785,12 +830,26 @@ try {
     $text=[IO.File]::ReadAllText($stdout)+[IO.File]::ReadAllText($stderr)
     if ($child.ExitCode -ne 0 -or $text -notmatch "\[tracking-demo\] session=1 frames=$frameCount snapshots=\d+ exit=0") { throw "Backend result missing/failed: $($child.ExitCode)" }
     if ($text -match '10014|Signal frame failed') { throw 'Backend processing/socket failure; no retry' }
+    if ($LostDisplay) {
+        # Measure from the last detection, not the last displayed CONFIRMED prediction.
+        $lastDetection=[regex]::Match($text,'signal frame_id=159 timestamp_us=(\d+) inputPoints=40')
+        if (!$lastDetection.Success) { throw 'Last measured passenger frame missing from Backend log' }
+        $detectedUs=[long]$lastDetection.Groups[1].Value
+        $lastVisibleAge=$lastLostUs-$detectedUs
+        $firstHiddenAge=$firstExpiredUs-$detectedUs
+        if ($lastVisibleAge -lt 4750000 -or $lastVisibleAge -gt 5000000 -or
+            $firstHiddenAge -le 5000000 -or $firstHiddenAge -gt 5300000) {
+            throw "CLOSED cabin LOST grace mismatch (last visible $lastVisibleAge us, first hidden $firstHiddenAge us)"
+        }
+        Write-Host ('CLOSED cabin LOST last visible={0} us first hidden={1} us' -f $lastVisibleAge,$firstHiddenAge)
+    }
     Write-Host "PASS frames=$frameCount inputTargetHz=20 snapshots=$($samples.Count) meanSourceIntervalUs=$meanUs clients=2 trackingID=1 visibleLost=$sawLost emptyAfterTrack=true silence=true EOF=true ExitCode=$($child.ExitCode)"
 } catch {
     Write-Host "FAIL stage=$stage error=$($_.Exception.ToString()) logs=$logs"
     foreach($path in @($stdout,$stderr)) { if(Test-Path $path) { Write-Host (Read-LiveLog $path) } }
     throw
 } finally {
+    if ($null -ne $feedCancel) { $feedCancel.Dispose() }
     foreach($ws in @($first,$second)) { if($ws) { $ws.Dispose() } }
     if($peer){$peer.Dispose()}; if($listener){$listener.Stop()}
     if($child) {
