@@ -52,6 +52,7 @@ TrackManager::TrackManager(TrackerConfig cfg) : cfg_(cfg) {}
 void TrackManager::reset() {
     tracks_.clear();
     removed_.clear();
+    keep_alive_.clear();
     next_internal_ = 0;
     next_id_ = 1;
     have_prev_ = false;
@@ -102,8 +103,10 @@ const std::vector<Track>& TrackManager::update(const FrameDetections& fd) {
     {
         std::vector<Track> kept;
         for (Track& t : tracks_) {
+            const bool keep = t.id >= 0 &&
+                std::find(keep_alive_.begin(), keep_alive_.end(), t.id) != keep_alive_.end();
             const bool expired =
-                (t.state == TrackState::LOST && t.time_since_update_s > cfg_.max_age_s) ||
+                (t.state == TrackState::LOST && !keep && t.time_since_update_s > cfg_.max_age_s) ||
                 (t.state == TrackState::TENTATIVE && t.time_since_update_s > cfg_.tentative_max_gap_s);
             if (expired) removed_.push_back(t); else kept.push_back(std::move(t));
         }

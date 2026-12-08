@@ -208,6 +208,86 @@ static void testClosedDoorDisplay() {
     }
 }
 
+// 8) 문 닫힌 캐빈에서 쓰러진 승객: 10초(max_age) 넘게 가려져도 트랙·표시 유지, 돌아오면 같은 ID
+//    대조: 서 있는 승객 / 문 열림 / 옵션 끔 은 기존대로 삭제
+static int fallThenVanish(TrackingEngine& e, DoorState door, bool fall, int gap_frames, FrameResult& r, int& f) {
+    for (int i = 0; i < 40; ++i, ++f) r = e.processFrame(frame(f, {det(0, 0.6, 1.7, DetZone::CABIN)}), door);
+    const int id = r.tracks.empty() ? -1 : r.tracks[0].id;
+    if (fall) {
+        for (int i = 0; i < 5; ++i, ++f) r = e.processFrame(frame(f, {det(0, 0.6, 1.7 - 0.28 * (i + 1), DetZone::CABIN)}), door);
+        for (int i = 0; i < 10; ++i, ++f) r = e.processFrame(frame(f, {det(0, 0.6, 0.3, DetZone::CABIN)}), door);
+    }
+    for (int i = 0; i < gap_frames; ++i, ++f) r = e.processFrame(frame(f, {}), door);
+    return id;
+}
+static void testKeepClosedDanger() {
+    std::printf("[8] 문 닫힌 캐빈 낙상 승객 트랙 유지\n");
+    {
+        TrackingEngine e; FrameResult r; int f = 0;
+        const int id = fallThenVanish(e, DoorState::CLOSED, true, 150, r, f);   // 15초 가려짐
+        const TrackOutput* t = find(r, id);
+        CHECK(t && t->lost && t->visible && t->safety == Safety::FALL, "닫힌 문 + FALL: 15초 가려져도 LOST 로 표시 유지");
+        r = e.processFrame(frame(f++, {det(0.1, 0.7, 0.3, DetZone::CABIN)}), DoorState::CLOSED);
+        t = find(r, id);
+        CHECK(t && !t->lost && t->safety != Safety::NORMAL, "다시 잡히면 같은 ID, 위험 상태 이어짐");
+        CHECK(e.manager().confirmedIdCount() == 1, "새 ID 없음");
+        // 문이 열리면 유지가 풀려 기존대로 삭제
+        for (int i = 0; i < 150; ++i, ++f) r = e.processFrame(frame(f, {}), DoorState::OPEN);
+        CHECK(find(r, id) == nullptr, "문 열림 후 max_age 지나면 삭제");
+    }
+    {
+        TrackingEngine e; FrameResult r; int f = 0;
+        const int id = fallThenVanish(e, DoorState::CLOSED, false, 150, r, f);
+        CHECK(find(r, id) == nullptr, "대조: 서 있는(NORMAL) 승객은 기존대로 삭제");
+    }
+    {
+        TrackingEngine e; FrameResult r; int f = 0;
+        const int id = fallThenVanish(e, DoorState::OPEN, true, 150, r, f);
+        CHECK(find(r, id) == nullptr, "대조: 문 열림 낙상은 기존대로 삭제");
+    }
+    {
+        // 넘겨주기: 유지 중인 트랙 옆(0.75 m, 게이트 밖·승계 반경 안)에 위험 상태를 물려받은 새 트랙이 생기면
+        // 옛 트랙은 유지 해제 (상태 머신이 옛 ID 를 NORMAL 로 내려놓음)
+        TrackingEngine e; FrameResult r; int f = 0;
+        const int id = fallThenVanish(e, DoorState::CLOSED, true, 30, r, f);
+        int newId = -1;
+        for (int i = 0; i < 40; ++i, ++f) {   // 옛 트랙 게이트 밖(0.75 m)에 낮은 자세로 다시 잡힘
+            r = e.processFrame(frame(f, {det(0.75, 0.6, 0.3, DetZone::CABIN)}), DoorState::CLOSED);
+            for (const auto& t : r.tracks) if (t.id != id && !t.lost) newId = t.id;
+        }
+        const TrackOutput* o = find(r, id);
+        const TrackOutput* n = find(r, newId);
+        CHECK(newId > 0 && n && n->safety != Safety::NORMAL, "새 트랙이 위험 상태를 물려받음");
+        CHECK(!o || !o->visible || o->safety == Safety::NORMAL, "옛 트랙은 빨간 점으로 남지 않음 (한 사람 = 점 하나)");
+        for (int i = 0; i < 120; ++i, ++f) r = e.processFrame(frame(f, {det(0.75, 0.6, 0.3, DetZone::CABIN)}), DoorState::CLOSED);
+        CHECK(find(r, id) == nullptr, "옛 트랙은 max_age 뒤 삭제");
+    }
+    {
+        // 가까이(0.7 m) 넘어진 두 사람: 한 명이 3초 가려져도(상태 머신이 아직 FALL 로 들고 있음) 빨간 점 유지
+        TrackingEngine e; FrameResult r; int f = 0;
+        for (int i = 0; i < 40; ++i, ++f)
+            r = e.processFrame(frame(f, {det(-0.35, 0.6, 1.7, DetZone::CABIN), det(0.35, 0.6, 1.7, DetZone::CABIN)}), DoorState::CLOSED);
+        for (int i = 0; i < 5; ++i, ++f) {
+            const double z = 1.7 - 0.28 * (i + 1);
+            r = e.processFrame(frame(f, {det(-0.35, 0.6, z, DetZone::CABIN), det(0.35, 0.6, z, DetZone::CABIN)}), DoorState::CLOSED);
+        }
+        for (int i = 0; i < 10; ++i, ++f)
+            r = e.processFrame(frame(f, {det(-0.35, 0.6, 0.3, DetZone::CABIN), det(0.35, 0.6, 0.3, DetZone::CABIN)}), DoorState::CLOSED);
+        int a = -1, b = -1;
+        for (const auto& t : r.tracks) (t.x < 0 ? a : b) = t.id;
+        for (int i = 0; i < 30; ++i, ++f) r = e.processFrame(frame(f, {det(0.35, 0.6, 0.3, DetZone::CABIN)}), DoorState::CLOSED);
+        const TrackOutput* ta = find(r, a);
+        const TrackOutput* tb = find(r, b);
+        CHECK(tb && !tb->lost && tb->safety == Safety::FALL, "옆 사람 FALL 유지");
+        CHECK(ta && ta->lost && ta->visible && ta->safety == Safety::FALL, "가려진 넘어진 사람도 빨간 점(FALL) 유지 (옆 사람에게 넘기지 않음)");
+    }
+    {
+        TrackingEngine e; e.setKeepClosedDanger(false); FrameResult r; int f = 0;
+        const int id = fallThenVanish(e, DoorState::CLOSED, true, 150, r, f);
+        CHECK(find(r, id) == nullptr, "대조: 옵션 끄면 기존대로 삭제");
+    }
+}
+
 int main() {
     testHallFilter();
     testEnterAndClose();
@@ -216,6 +296,7 @@ int main() {
     testReset();
     testDisplayGrace();
     testClosedDoorDisplay();
+    testKeepClosedDanger();
     std::printf(g_fail ? "\n실패 %d건\n" : "\n전부 통과\n", g_fail);
     return g_fail ? 1 : 0;
 }
