@@ -127,6 +127,23 @@ async function requestWithRetry(route, method, send, log = console.warn) {
   }
 }
 
+async function replaceFollowLease(pending, target, deadline, rename = fs.rename, platform = process.platform) {
+  const backoff = [10, 20, 40];
+  for (let attempt = 0; ; ++attempt) {
+    if (Date.now() >= deadline) throw Error('Replay approval expired before the lease could be published.');
+    try {
+      await rename(pending, target);
+      return;
+    } catch (error) {
+      // A Windows reader without FILE_SHARE_DELETE can briefly prevent replacement.
+      const wait = backoff[attempt];
+      if (platform !== 'win32' || error.code !== 'EPERM' || wait === undefined ||
+          Date.now() + wait >= deadline) throw error;
+      await delay(wait);
+    }
+  }
+}
+
 async function main(root, { virtual = false, virtualReplay = virtual, measuredDoorFollow = false } = {}) {
   if (measuredDoorFollow && virtual && !virtualReplay) throw Error('Virtual measured door follow requires managed replay.');
   const hasMap = await fs.lstat(path.join(root, 'scenario-map.json')).then(() => true, error => {
@@ -173,14 +190,20 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
   });
   let stopping = false, backend, epoch, scenario, approved = false, completed = false;
   async function clearFollowLease() {
-    if (backend?.followLease) await fs.rm(backend.followLease, { force: true });
+    if (backend?.followLease) {
+      await fs.rm(backend.followLease, { force: true });
+      backend.followLeaseExpires = undefined;
+    }
   }
   async function writeFollowLease(issued) {
     if (!backend.followLease) return;
     const pending = backend.followLease + '.new';
+    const expires = issued + 1500;
+    const deadline = Math.min(expires, backend.followLeaseExpires ?? expires);
     try {
-      await fs.writeFile(pending, epoch + ' ' + issued + ' ' + (issued + 1500) + '\n');
-      await fs.rename(pending, backend.followLease);
+      await fs.writeFile(pending, epoch + ' ' + issued + ' ' + expires + '\n');
+      await replaceFollowLease(pending, backend.followLease, deadline);
+      backend.followLeaseExpires = expires;
     } finally {
       await fs.rm(pending, { force: true });
     }
@@ -294,4 +317,4 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
 if (require.main === module) {
   main(__dirname, { virtual: process.argv.includes("--virtual"), measuredDoorFollow: process.argv.includes("--measured-door-follow") }).catch(error => { console.error('[exhibit] ' + error.message); process.exitCode = 1; });
 }
-module.exports = { requestWithRetry, main, monitor, stopBackend, portReleased, preparation };
+module.exports = { requestWithRetry, replaceFollowLease, main, monitor, stopBackend, portReleased, preparation };
