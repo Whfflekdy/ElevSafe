@@ -69,10 +69,12 @@ add_library(elevsafe_model
     ../firmware/common/device_protocol.cpp
     ../firmware/common/door_controller.cpp
     ../firmware/virtual/virtual_transport.cpp
+    src/exhibit_measured_follow.cpp
     src/hardware_bridge.cpp
     src/model_diagnostics.cpp
     src/serial_transport.cpp)
-target_include_directories(elevsafe_model PUBLIC src ../firmware/common ../firmware/virtual)
+target_include_directories(elevsafe_model PUBLIC src ../firmware/common ../firmware/virtual
+    PRIVATE include ../signal_processing/include)
 target_compile_features(elevsafe_model PUBLIC cxx_std_20)
 target_link_libraries(elevsafe_model PRIVATE Threads::Threads)
 target_link_libraries(elevsafe_backend PRIVATE elevsafe_model)

@@ -6,6 +6,13 @@
 #include "model_diagnostics.h"
 #include "virtual_transport.h"
 #include "../../firmware/boards/esp32_devkitc/main/board_logic.h"
+#include <fstream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1977,6 +1984,68 @@ void measuredFollowSerial()
     check(board.output().drive == Drive::Off, "previous arm cannot leak across INHIBIT");
 }
 
+void measuredFollowLeaseRevocation()
+{
+    using namespace std::chrono;
+    using Follow = ExhibitMeasuredFollow;
+    using Clock = Follow::Clock;
+    const auto path = std::filesystem::temp_directory_path() /
+        ("elevsafe-follow-revocation-" + std::to_string(Clock::now().time_since_epoch().count()));
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{path};
+    Follow follow;
+    std::uint64_t lastEpoch{};
+    const auto write = [&](unsigned epoch, milliseconds ttl) {
+        auto wall = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        std::ofstream(path) << epoch << ' ' << wall << ' ' << wall + ttl.count() << '\n';
+    };
+    const auto read = [&] {
+        auto now = Clock::now();
+        return follow.authorization(path, true, lastEpoch, now, now);
+    };
+    const auto acquire = [&] {
+        write(41, 1500ms);
+        auto authorization = read();
+        check(authorization && authorization->valid(), "valid measured lease");
+        return *authorization;
+    };
+
+    auto original = acquire();
+    write(42, 1500ms);
+    check(!read() && !original.current->load(), "epoch change revokes in-flight authority");
+    original = acquire();
+    write(41, 0ms);
+    check(!read() && !original.current->load(), "expired lease revokes in-flight authority");
+    original = acquire();
+    std::filesystem::remove(path);
+    check(!read() && !original.current->load(), "explicit removal revokes immediately");
+    original = acquire();
+    std::ofstream(path) << "41 invalid\n";
+    check(!read() && !original.current->load(), "malformed lease revokes immediately");
+#ifdef _WIN32
+    const auto lock = [&] {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(h != INVALID_HANDLE_VALUE, "test sharing violation");
+        return h;
+    };
+    original = acquire();
+    std::jthread unlock([h = lock()] { std::this_thread::sleep_for(5ms); CloseHandle(h); });
+    auto recovered = read();
+    check(recovered && recovered->valid() && recovered->current == original.current,
+          "brief sharing violation preserves active command after a verified reread");
+    unlock.join();
+    auto h = lock();
+    auto denied = read();
+    CloseHandle(h);
+    check(!denied && !original.current->load(), "persistent sharing violation fails closed");
+    original = acquire();
+    h = lock();
+    std::this_thread::sleep_for(1510ms);
+    auto expired = read();
+    CloseHandle(h);
+    check(!expired && !original.current->load(), "sharing failure cannot carry expired authority");
+#endif
+}
+
 void measuredFollowVirtual()
 {
     using Follow = ExhibitMeasuredFollow;
@@ -2093,6 +2162,7 @@ int main()
         exhibitSyncProtocol();
         exhibitPhysicalTakeover();
         exhibitReplayDeclaration();
+        measuredFollowLeaseRevocation();
         measuredFollowVirtual();
         measuredFollowSerial();
         measuredFollowSerialBridge();

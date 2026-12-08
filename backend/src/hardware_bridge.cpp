@@ -707,7 +707,10 @@ void HardwareBridge::run() noexcept
                         if (p.request.source == Source::MeasuredFollow &&
                             (!p.authorization.current->load() || (!p.acked && !p.authorization.valid())))
                         {
-                            std::osyncstream(std::cerr) << "[model] measured command authority revoked in flight\n";
+                            std::osyncstream(std::cerr) << "[model] measured command authority revoked in flight"
+                                << " reason=" << (p.authorization.current->load() ? "send-deadline" : "permit-revoked")
+                                << " ticket=" << p.ticket << " id=" << id << " boot=" << p.request.boot
+                                << " session=" << p.request.session << " ack=" << p.acked << " applied=" << p.applied << '\n';
                             requestInhibit();
                             break;
                         }

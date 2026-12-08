@@ -1115,11 +1115,13 @@ int main(int argc, char** argv)
                     {
                         using Phase = model::ExhibitInitialSync::Phase;
                         const auto approval = measuredFollow.authorization(followLease,
-                            followReplay && feedbackDoor->deviceEpoch() == followDeviceEpoch,
-                            lastFollowEpoch, now, *lastRadarObservationAt);
+                            followReplay, lastFollowEpoch, now, *lastRadarObservationAt,
+                            feedbackDoor->deviceEpoch() == followDeviceEpoch);
                         std::string_view blocked;
                         if (exhibitCycle.safetyHold()) blocked = "safety HOLD";
-                        else if (!approval || !approval->valid()) blocked = "replay lease or freshness";
+                        else if (!approval) blocked = "replay authority unavailable";
+                        else if (!approval->valid()) blocked = Door::Clock::now() >= *lastRadarObservationAt + std::chrono::seconds(1)
+                            ? "radar observation stale" : "command deadline elapsed";
                         else if (consumed || !localAllowed || exhibitCycle.blocksMeasuredFollow() ||
                             feedbackDoor->busyForMeasuredFollow()) blocked = "control or motion active";
                         else if (initialSync.phase() != Phase::Complete &&

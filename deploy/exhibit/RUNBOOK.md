@@ -272,6 +272,8 @@ deploy/exhibit/
 - Backend가 재생 권한과 관측을 확인합니다. ESP32는 관리형 런처의 옵션이 켠 장치 권한과
   현재 Serial 세션을 확인합니다. 일반 AUTO OPEN과 비관리형 실행은 계속 거부합니다.
 
+Windows Backend는 승인 파일을 원자적으로 교체할 수 있게 열고, 공유 위반(32)만 기존 lease와 Radar 신선도 기한 안에서 최대 세 번 다시 읽습니다. 로그의 `authority rejected reason=`은 판독·만료·epoch·장치 세션 오류를 구분합니다. 이동 중 차단 로그의 `ticket`, `ack`, `applied`로 해당 명령을 대조할 수 있습니다.
+
 ### 관리형 전환과 자동 닫힘
 
 Emulator가 명시적 선택 epoch를 제공하면 같은 프로필의 새 PCR 또는 Replay에서 해당 Radar 세션의 정상 EOF 한 번을 식별합니다. 준비 대기 중에는 카드를 한 번 선택하고 실제 닫힘을 확인한 뒤 CLOSED를 선언합니다. 실제 장치 연결이 끊기거나 같은 epoch에서 준비 상태를 잃으면 런처가 종료됩니다. 이전 Emulator도 기존 재연결 예산으로 실행할 수 있습니다.
