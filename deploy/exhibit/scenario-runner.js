@@ -22,6 +22,8 @@ function monitor(exe, args, options) {
     createInterface({ input: stream }).on('line', line => {
       console.log(line);
       state.lines++;
+      const session = /^\[radar\] session=(\d+) begin /.exec(line);
+      if (session) state.radarSession = Number(session[1]);
       if (line === '[exhibit-launcher] motion_ready=1') state.ready = true;
       if (line === '[exhibit-launcher] motion_ready=0') state.ready = false;
       if (line.startsWith('[model] STATUS ')) {
@@ -95,6 +97,7 @@ async function stopBackend(state, timeout = 8000) {
     throw Error('Backend shutdown or its new INHIBIT response was not confirmed. Disconnect servo power before recovery.');
   }
   await fs.unlink(state.stopFile);
+  await fs.rm(state.stopFile + '.transition', { force: true });
 }
 
 function preparation(backend, scenario, state) {
@@ -171,10 +174,11 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
   async function readSelection() {
     const response = await request('state');
     if (!response.ok) throw Error('Emulator control refused.');
-    const [epoch, selected, phase, count] = (await response.text()).split('\n');
+    const [epoch, selected, phase, count, selectionEpoch] = (await response.text()).split('\n');
     if (!/^\d+$/.test(epoch) || !['waiting', 'cutting', 'approved', 'streaming', 'completed'].includes(phase) ||
         !/^[01]$/.test(count)) throw Error('Invalid Emulator state response.');
-    return { epoch, selected, phase, count: Number(count) };
+    if (selectionEpoch && !/^\d+$/.test(selectionEpoch)) throw Error('Invalid Emulator selection epoch.');
+    return { epoch, selected, phase, count: Number(count), selectionEpoch };
   }
 
   await portReleased(8080);
@@ -226,6 +230,10 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
       const state = await readSelection();
       if (epoch !== state.epoch) {
         await clearFollowLease();
+        const previous = epoch;
+        const radarSession = backend?.radarSession;
+        if (state.selected && state.selectionEpoch && state.selectionEpoch !== state.epoch)
+          throw Error('Playback epoch changed without an explicit selection.');
         epoch = state.epoch;
         approved = false;
         completed = false;
@@ -233,6 +241,15 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
         if (state.selected) {
           try { scenario = await resolveScenario(state.selected); }
           catch (error) { console.error(error.message); }
+          if (backend && scenario?.profile === backend.profile && radarSession && previous &&
+              state.selectionEpoch === epoch && BigInt(epoch) > BigInt(previous)) {
+            const file = backend.stopFile + '.transition';
+            const expires = Date.now() + 1000;
+            try {
+              await fs.writeFile(file + '.new', [radarSession, epoch, expires].join(' '));
+              await replaceFollowLease(file + '.new', file, expires);
+            } finally { await fs.rm(file + '.new', { force: true }); }
+          }
           if (scenario) console.log('Selected ' + scenario.id + '. Waiting for door readiness.');
         }
       }
@@ -258,6 +275,7 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
           if (remoteControl) args.push('--ws-remote-control');
           backend = monitor(backendExe, args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
             env: { ...process.env, ELEVSAFE_EXHIBIT_STOP_FILE: stopFile,
+              ...(state.selectionEpoch ? { ELEVSAFE_EXHIBIT_SELECTION_EVENTS: '1' } : {}),
               ...(followLease ? { ELEVSAFE_EXHIBIT_FOLLOW_LEASE: followLease } : {}),
               ...(virtual && virtualReplay ? { ELEVSAFE_EXHIBIT_VIRTUAL_REPLAY: '1' } : {}),
               CONTROL_LOCAL_TOKEN: remoteControl ? settings.controlLocalToken : '' } });

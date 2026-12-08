@@ -843,6 +843,7 @@ int main(int argc, char** argv)
             });
         }
         elevsafe::RadarReconnectBudget retryBudget;
+        std::uint64_t lastTransitionEpoch{};
         // Accessed only by the Radar owner thread, including its synchronous callbacks.
         bool arrivalPending = emulatorAutoCycle;
         std::optional<elevsafe::sp::DoorState> reconnectDoorState;
@@ -1502,6 +1503,39 @@ int main(int argc, char** argv)
             if (radarStop.load(std::memory_order_relaxed) || profileDiagnostics.cancelled)
             { result = 0; break; }
             if (!elevsafe::RetinaClient::retryable(profileDiagnostics, reconnectEof)) break;
+            // Only a fresh, explicit GUI selection bound to this Backend and Radar session
+            // can explain a clean EOF. The launcher polls the Emulator asynchronously.
+            if (managedExhibit && profileDiagnostics.connected && profileDiagnostics.stage == "eof" &&
+                profileDiagnostics.bufferedBytes == 0 && std::getenv("ELEVSAFE_EXHIBIT_SELECTION_EVENTS"))
+            {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(700);
+                bool selected = false;
+                do
+                {
+                    std::ifstream marker(std::string(stopFile) + ".transition");
+                    std::uint64_t endedSession{}, epoch{};
+                    std::int64_t expires{};
+                    char trailing{};
+                    const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    if ((marker >> endedSession >> epoch >> expires) && !(marker >> trailing) &&
+                        endedSession == session && epoch > lastTransitionEpoch && expires > wall && expires <= wall + 1000)
+                    {
+                        lastTransitionEpoch = epoch;
+                        selected = true;
+                        break;
+                    }
+                    if (radarStop.load(std::memory_order_relaxed)) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                } while (std::chrono::steady_clock::now() < until);
+                if (selected)
+                {
+                    std::osyncstream(std::cerr) << "[radar] managed transition epoch=" << lastTransitionEpoch
+                        << " after_session=" << session << '\n';
+                    if (lastDoorState) reconnectDoorState = lastDoorState;
+                    continue;
+                }
+            }
             const auto next = retryBudget.schedule(elevsafe::RadarReconnectBudget::Clock::now(), profileDiagnostics.connected);
             if (!next)
             {
