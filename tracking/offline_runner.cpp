@@ -71,7 +71,7 @@ static DoorRow doorAtFrame(const std::map<int64_t, DoorRow>& m, int64_t frame) {
 }
 
 // ---- options --------------------------------------------------------------
-struct RunOptions { int hall = -1; };   // -1: door csv 의 hall_enabled 를 따른다
+struct RunOptions { int hall = -1; int keep_closed_danger = 1; };   // -1: door csv 의 hall_enabled 를 따른다
 
 static bool applyOption(TrackerConfig& c, ClusterParams& cp, elevsafe::Config& sc,
                         RunOptions& ro, int& min_points, const std::string& kv) {
@@ -96,6 +96,7 @@ static bool applyOption(TrackerConfig& c, ClusterParams& cp, elevsafe::Config& s
     else if (k == "cluster_min_pts")      cp.min_pts = (int)v;
     else if (k == "min_points")           min_points = (int)v;
     else if (k == "hall")                 ro.hall = (v != 0) ? 1 : 0;
+    else if (k == "keep_closed_danger")   ro.keep_closed_danger = (v != 0) ? 1 : 0;
     else if (k == "hall_safety")          sc.hall_safety_enabled = (v != 0);
     else if (k == "door_fall")            sc.door_fall_enabled = (v != 0);
     else if (k == "immobile_sec")         sc.immobile_sec = v;
@@ -181,6 +182,7 @@ int main(int argc, char** argv) {
         }
 
         TrackingEngine eng(cfg, cparams, min_points, scfg);
+        eng.setKeepClosedDanger(ro.keep_closed_danger != 0);
         std::ofstream fo(out_path);
         if (!fo) { std::cerr << "Cannot write result file: " << out_path << "\n"; return 1; }
         std::ofstream fs(state_path);

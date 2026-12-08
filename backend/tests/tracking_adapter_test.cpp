@@ -788,8 +788,19 @@ int main(int argc, char** argv)
         expect(lateWire.size() == 1 && lateWire[0]["id"] == safetyId &&
             lateWire[0]["lost"] == true && lateWire[0]["safety_state"] == "IMMOBILE",
             "danger LOST track was hidden within its 10s display grace");
+        // 문 닫힌 캐빈의 위험 승객은 10초(max_age)가 지나도 문이 열릴 때까지 트랙·표시 유지 (C keep_closed_danger)
         series.timestamp_us = lastDangerUs + 10100000;
-        expect(safety.observe(series).tracks.empty(), "danger track survived past the existing 10s retention limit");
+        const auto keptDanger = safety.observe(series);
+        expect(keptDanger.tracks.size() == 1 && keptDanger.tracks[0].id == safetyId.get<int>()
+            && keptDanger.tracks[0].lost && keptDanger.tracks[0].visible
+            && keptDanger.tracks[0].safety == elevsafe::Safety::IMMOBILE,
+            "closed-cabin danger track was dropped before the door opened");
+        // 문이 열리면 기존 10초 유지 규칙으로 돌아가 삭제
+        series.estimated_door_state = DoorState::OPEN;
+        series.timestamp_us = lastDangerUs + 10200000;
+        (void)safety.observe(series);
+        series.timestamp_us = lastDangerUs + 10300000;
+        expect(safety.observe(series).tracks.empty(), "danger track survived past the 10s retention limit after the door opened");
         Demo resetSafety;
         series = {};
         observed = observe(resetSafety, DoorState::CLOSED);

@@ -99,6 +99,10 @@ public:
     const TrackerConfig& config() const { return cfg_; }
     void reset();
 
+    // max_age_s 만료를 건너뛸 공개 ID (다음 update 부터 적용, 매 프레임 새로 지정).
+    // 문 닫힌 캐빈 안에서 쓰러진(FALL·IMMOBILE) 승객이 가려져도 트랙을 지우지 않기 위함.
+    void setKeepAliveIds(std::vector<int> ids) { keep_alive_ = std::move(ids); }
+
 private:
     bool gateCost(const Track& t, const Detection& d, double& cost) const;
     void confirm(Track& t);
@@ -106,6 +110,7 @@ private:
     TrackerConfig cfg_;
     std::vector<Track> tracks_;
     std::vector<Track> removed_;
+    std::vector<int> keep_alive_;
     int next_internal_ = 0;
     int next_id_ = 1;
     int64_t prev_ts_ = 0;

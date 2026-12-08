@@ -28,6 +28,8 @@
 #include "elevsafe_types.hpp"
 #include "state_machine.hpp"
 #include <algorithm>
+#include <iterator>
+#include <map>
 #include "track_to_state.hpp"
 
 struct TrackOutput {
@@ -112,11 +114,14 @@ public:
         r.hold_exceeded = st.hold_exceeded;
         r.door_open_limit_warning = st.door_open_limit_warning;
         r.reason = st.reason;
+        std::vector<int> keep_ids;   // 다음 프레임에 만료하지 않을 ID (문 닫힘 + 캐빈·문턱 + 위험)
+        std::vector<int> remembered; // 상태 머신이 내려놓아 기억값으로 위험 표시 중인 ID
         for (const Track& t : tracks) {
             if (t.state == TrackState::TENTATIVE || t.id < 0) continue;   // 공개 ID 없는 트랙 제외
             TrackOutput o = makeOutput(t);
+            bool sm_has = false;   // 상태 머신이 아직 이 ID 를 들고 있음 (lost_grace 안)
             for (const elevsafe::TrackStatus& s : st.tracks)
-                if (s.id == t.id) { o.phase = s.phase; o.safety = s.safety; break; }
+                if (s.id == t.id) { o.phase = s.phase; o.safety = s.safety; sm_has = true; break; }
             // 표시 유예: CONFIRMED 는 항상 표시, LOST 는 유예 시간 이내일 때만 표시
             const bool closed = door == elevsafe::DoorState::CLOSED;
             // 문이 닫혀 있고 마지막으로 캐빈·문턱 안쪽에서 본 승객은 밖으로 나갈 수 없음
@@ -130,16 +135,61 @@ public:
                 o.x = std::clamp(o.x, -kCabinHalfWidth, kCabinHalfWidth);
                 o.y = std::clamp(o.y, kInsideYMin, kCabinYMax);
             }
+            // 문 닫힌 캐빈에서 쓰러진 승객은 나갈 수 없으므로, 가려져도 문이 열릴 때까지 트랙·표시 유지.
+            // 상태 머신은 12초(lost_grace_danger_sec) 끊기면 그 ID 를 내려놓으므로(승계 버퍼로 넘김),
+            // 그 뒤에도 LOST 동안은 마지막 위험 상태를 기억해서 표시한다.
+            // 상태 머신이 아직 들고 있으면서 NORMAL 이면(다른 트랙이 위험 상태를 물려받음) 기억을 지운다.
+            bool keep_danger = false;
+            if (keep_closed_danger_ && inside_closed) {
+                auto kit = kept_danger_.find(o.id);
+                if (o.safety != elevsafe::Safety::NORMAL) kept_danger_[o.id] = o.safety;
+                else if (o.lost && !sm_has && kit != kept_danger_.end()) { o.safety = kit->second; remembered.push_back(o.id); }
+                else if (kit != kept_danger_.end()) kept_danger_.erase(kit);   // 다시 잡혔는데 NORMAL: 해제
+                keep_danger = o.safety != elevsafe::Safety::NORMAL;
+            } else {
+                kept_danger_.erase(o.id);
+            }
+            if (keep_danger) keep_ids.push_back(o.id);
             if (o.lost) {
                 // 닫힌 캐빈 안 승객은 더 오래 표시 (다인원 가려짐 깜빡임 완화)
                 double grace = inside_closed ? cabin_closed_grace_s_ : display_grace_s_;
                 if (o.safety != elevsafe::Safety::NORMAL && danger_display_grace_s_ > grace) grace = danger_display_grace_s_;
-                o.visible = (o.time_since_update_s <= grace);
-                const double ratio = (grace > 0) ? (o.time_since_update_s / grace) : 1.0;
-                o.display_alpha = o.visible ? static_cast<float>(1.0 - 0.7 * ratio) : 0.0f;
+                if (keep_danger) {
+                    o.visible = true;
+                    o.display_alpha = 0.3f;   // 점선(LOST) 최저 농도로 계속 표시
+                } else {
+                    o.visible = (o.time_since_update_s <= grace);
+                    const double ratio = (grace > 0) ? (o.time_since_update_s / grace) : 1.0;
+                    o.display_alpha = o.visible ? static_cast<float>(1.0 - 0.7 * ratio) : 0.0f;
+                }
             }
             r.tracks.push_back(o);
         }
+        // 넘겨주기: 상태 머신이 내려놓은(기억값으로 표시 중인) LOST 트랙 가까이(승계 반경)에
+        // 다른 위험 트랙이 잡히면, 그쪽이 같은 사람(승계 버퍼로 물려받음).
+        // 유지를 풀고 기존 규칙(표시 유예·max_age)으로 돌려 한 사람이 점 두 개로 보이지 않게 한다.
+        {
+            const double r2 = sm_.config().inherit_radius_m * sm_.config().inherit_radius_m;
+            for (TrackOutput& o : r.tracks) {
+                // 상태 머신이 아직 들고 있는 ID 는 상태 머신 판단을 따름 (근처에 넘어진 사람이 둘이어도 건드리지 않음)
+                if (!o.lost || std::find(remembered.begin(), remembered.end(), o.id) == remembered.end()) continue;
+                bool handed = false;
+                for (const TrackOutput& n : r.tracks) {
+                    if (n.id == o.id || n.lost || n.safety == elevsafe::Safety::NORMAL) continue;
+                    const double dx = n.x - o.x, dy = n.y - o.y;
+                    if (dx * dx + dy * dy <= r2) { handed = true; break; }
+                }
+                if (!handed) continue;
+                keep_ids.erase(std::remove(keep_ids.begin(), keep_ids.end(), o.id), keep_ids.end());
+                o.safety = elevsafe::Safety::NORMAL;   // 위험 상태는 새 트랙이 가짐
+                o.visible = o.time_since_update_s <= cabin_closed_grace_s_;
+                o.display_alpha = o.visible
+                    ? static_cast<float>(1.0 - 0.7 * o.time_since_update_s / cabin_closed_grace_s_) : 0.0f;
+            }
+        }
+        for (auto it = kept_danger_.begin(); it != kept_danger_.end();)   // 지워진·넘겨준 트랙 정리
+            it = std::count(keep_ids.begin(), keep_ids.end(), it->first) ? std::next(it) : kept_danger_.erase(it);
+        tm_.setKeepAliveIds(std::move(keep_ids));
         return r;
     }
 
@@ -149,8 +199,11 @@ public:
     void setDisplayGrace(double s) { display_grace_s_ = (s < 0 ? 0 : s); }
     double displayGrace() const { return display_grace_s_; }
 
+    // 문 닫힌 캐빈·문턱의 FALL·IMMOBILE 승객 트랙을 문이 열릴 때까지 지우지 않음 (기본 켬)
+    void setKeepClosedDanger(bool v) { keep_closed_danger_ = v; }
+
     // 세션 초기화·재연결: 트랙, ID 번호, 상태 머신(낙상/부동/HOLD/CLOSE 상태)을 모두 지운다.
-    void reset() { tm_.reset(); sm_.reset(); }
+    void reset() { tm_.reset(); sm_.reset(); kept_danger_.clear(); }
 
     // HALL 처리 켜기/끄기 (A의 SafetyConfig.hall_enabled 와 맞출 것)
     void setHallEnabled(bool v) { sm_.setHallEnabled(v); }
@@ -210,6 +263,8 @@ private:
     int min_points_;
     elevsafe::StateMachine sm_;
     double display_grace_s_ = 0.5;
+    bool keep_closed_danger_ = true;
+    std::map<int, elevsafe::Safety> kept_danger_;   // 문 닫힘 동안 유지 중인 위험 승객 ID -> 마지막 위험 상태
     double danger_display_grace_s_ = 10.0;  // 위험(FALL·IMMOBILE) 승객 LOST 표시 유예 [s] = 트랙 유지 max_age_s. 가려진 누운 사람이 화면에서 사라지지 않게 (EV_S4-6_t03 공백 13.6→4.3초)
     // 문 닫힘 표시 정리용 캐빈 경계 [m] (3~6차 cfg cabin ROI: x ±0.75, y ~1.47)
     static constexpr double kCabinHalfWidth = 0.75, kCabinYMax = 1.47, kInsideYMin = 0.0;
