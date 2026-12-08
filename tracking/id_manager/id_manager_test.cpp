@@ -77,6 +77,20 @@ static void testMissedFrames() {
         CHECK(removed, "max_age 초과 시 LOST 트랙 삭제 (removedTracks에 기록)");
         CHECK(m.confirmedIdCount() == 2, "재등장 시 새 ID 부여 (삭제 후 재연결은 안 됨)");
     }
+    {
+        TrackerConfig c; c.max_age_s = 0.15;
+        TrackManager m(c);
+        int id0 = -1; bool removed = false;
+        for (int f = 0; f < 45; ++f) {
+            std::vector<Detection> ds;
+            if (f < 20 || f > 22) ds.push_back(det(0.05 * 19, 4.0, 1.0));
+            if (f == 19) id0 = nearestId(m, 0.05 * 19, 4.0);
+            if (f >= 19) m.setKeepAliveIds({id0});
+            m.update(frame(f, ds));
+            if (!m.removedTracks().empty()) removed = true;
+        }
+        CHECK(!removed && m.confirmedIdCount() == 1, "keep-alive ID 는 max_age 넘어도 삭제 안 됨, 같은 ID 로 재연결");
+    }
 }
 
 static void testFall(double gate_z, bool expectSameId, const char* title) {
