@@ -357,6 +357,10 @@ body {
 .status-box { background-color: #0f172a; padding: 15px; border-radius: 8px; text-align: center; border: 1px solid #475569; }
 .status-box h3 { margin: 0 0 10px 0; font-size: 14px; color: #94a3b8; }
 .status-indicator { font-size: 18px; font-weight: bold; padding: 12px; border-radius: 6px; }
+.status-indicator--two-line { display: flex; flex-direction: column; gap: 5px; line-height: 1.3;}
+
+.door-status-measured { font-size: 13px; font-weight: 500; color: rgba(255, 255, 255, 0.72); word-break: keep-all;}
+.door-status-model { font-size: 17px; font-weight: 700; color: #ffffff; word-break: keep-all;}
 
 .normal-open { background-color: #10b981; color: white; }
 .normal-close { background-color: #3b82f6; color: white; }
