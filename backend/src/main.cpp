@@ -1513,15 +1513,10 @@ int main(int argc, char** argv)
                 do
                 {
                     std::ifstream marker(std::string(stopFile) + ".transition");
-                    std::uint64_t endedSession{}, epoch{};
-                    std::int64_t expires{};
-                    char trailing{};
                     const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::system_clock::now().time_since_epoch()).count();
-                    if ((marker >> endedSession >> epoch >> expires) && !(marker >> trailing) &&
-                        endedSession == session && epoch > lastTransitionEpoch && expires > wall && expires <= wall + 1000)
+                    if (retryBudget.consumeSelection(marker, session, wall, lastTransitionEpoch))
                     {
-                        lastTransitionEpoch = epoch;
                         selected = true;
                         break;
                     }

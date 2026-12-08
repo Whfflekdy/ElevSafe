@@ -2,6 +2,8 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <istream>
 #include <optional>
 
 namespace elevsafe
@@ -24,6 +26,22 @@ namespace elevsafe
             ++m_retries;
             return now + delay;
         }
+        // A selection grants one reconnect only for the connected session which ended.
+        // Keep the epoch watermark outside the ordinary retry budget across confirmed replays.
+        bool consumeSelection(std::istream& marker, std::size_t session, std::int64_t wall,
+                              std::uint64_t& lastEpoch)
+        {
+            std::uint64_t endedSession{}, epoch{};
+            std::int64_t expires{};
+            char trailing{};
+            if (!(marker >> endedSession >> epoch >> expires) || (marker >> trailing) ||
+                endedSession != session || epoch <= lastEpoch || expires <= wall || expires > wall + 1000)
+                return false;
+            lastEpoch = epoch;
+            m_deadline.reset();
+            return true;
+        }
+
         std::size_t retries() const noexcept { return m_retries; }
         std::optional<Clock::time_point> deadline() const noexcept { return m_deadline; }
 
