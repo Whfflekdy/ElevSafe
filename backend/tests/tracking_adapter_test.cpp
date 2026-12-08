@@ -162,16 +162,16 @@ namespace
         detection.cz = 1;
         detection.n_points = 40;
         detection.zone = elevsafe::DetZone::CABIN;
-        const auto frame = [&](std::int64_t time, bool detected) {
+        const auto frame = [&](std::int64_t time, bool detected, elevsafe::DoorState door = elevsafe::DoorState::UNKNOWN) {
             FrameDetections input{};
             input.timestamp_us = time;
             if (detected) input.detections.push_back(detection);
-            return engine.processFrame(input);
+            return engine.processFrame(input, door);
         };
-        const auto seed = [&] {
+        const auto seed = [&](elevsafe::DoorState door = elevsafe::DoorState::UNKNOWN) {
             engine.reset();
             FrameResult confirmed;
-            for (int i = 0; i < TrackerConfig{}.n_init; ++i) confirmed = frame(i * 50000, true);
+            for (int i = 0; i < TrackerConfig{}.n_init; ++i) confirmed = frame(i * 50000, true, door);
             expect(confirmed.tracks.size() == 1 && !confirmed.tracks[0].lost, "seed did not confirm track");
             return confirmed;
         };
@@ -228,6 +228,13 @@ namespace
             "expired public id leaked to tentative replacement");
         engine.reset();
         expect(wire(frame(0, false)).empty(), "Radar reset retained prior passengers");
+        constexpr auto closed = elevsafe::DoorState::CLOSED;
+        const auto closedTime = seed(closed).timestamp_us;
+        const auto nearEnd = wire(frame(closedTime + 4900000, false, closed));
+        expect(nearEnd.size() == 1 && nearEnd.front()["lost"] == true, "closed cabin lost before 5s");
+        const auto afterEnd = frame(closedTime + 5100000, false, closed);
+        expect(afterEnd.tracks.size() == 1 && wire(afterEnd).empty(),
+            "closed cabin LOST display did not expire independently of track retention");
     }
 
     void testPeriodicSnapshotSchedule()
@@ -767,12 +774,22 @@ int main(int argc, char** argv)
         passenger = safetyJson(observed);
         expect(passenger["id"] == safetyId && passenger["safety_state"] == "IMMOBILE",
             "C IMMOBILE did not reach v7 with the same ID");
+        const auto lastDangerUs = observed.timestamp_us;
         series.clusters.clear();
         series.timestamp_us += static_cast<std::int64_t>(TrackerConfig{}.lost_after_s * 1000000);   // lost_after_s 를 넘는 공백
         observed = safety.observe(series);
         expect(observed.tracks.size() == 1 && observed.tracks[0].lost
             && observed.safety_state == elevsafe::Safety::IMMOBILE, "empty frame did not preserve C LOST safety");
         expect(phaseSnapshot(observed, DoorState::CLOSED)["passengers"].empty(), "LOST track exposed in v7");
+        series.timestamp_us = lastDangerUs + 9900000;
+        const auto lateDanger = safety.observe(series);
+        const auto lateWire = Json::parse(elevsafe::trackingSnapshot(lateDanger.timestamp_us, lateDanger.tracks,
+            utc, "CLOSED", std::nullopt, true))["passengers"];
+        expect(lateWire.size() == 1 && lateWire[0]["id"] == safetyId &&
+            lateWire[0]["lost"] == true && lateWire[0]["safety_state"] == "IMMOBILE",
+            "danger LOST track was hidden within its 10s display grace");
+        series.timestamp_us = lastDangerUs + 10100000;
+        expect(safety.observe(series).tracks.empty(), "danger track survived past the existing 10s retention limit");
         Demo resetSafety;
         series = {};
         observed = observe(resetSafety, DoorState::CLOSED);

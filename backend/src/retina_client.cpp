@@ -276,6 +276,9 @@ namespace elevsafe
         if (diagnostics.stage == "idle_timeout") return diagnostics.timedOut && diagnostics.errorCode == 0;
         if (diagnostics.stage != "connect" && diagnostics.stage != "receive") return false;
 #ifdef _WIN32
+        if (diagnostics.errorCode == WSAEFAULT)
+            return diagnostics.stage == "connect" &&
+                (diagnostics.socketOperation == "connect" || diagnostics.socketOperation == "connect_SO_ERROR");
         return diagnostics.errorCode == WSAECONNREFUSED || diagnostics.errorCode == WSAECONNRESET
             || diagnostics.errorCode == WSAECONNABORTED || diagnostics.errorCode == WSAETIMEDOUT
             || diagnostics.errorCode == WSAENETUNREACH || diagnostics.errorCode == WSAEHOSTUNREACH

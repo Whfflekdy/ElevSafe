@@ -48,3 +48,200 @@ $ingest = Read-Host '학교에서 제공한 /ingest 주소, 키 제외'
 ## 종료
 
 구동이 멈추면 Backend 콘솔에서 Ctrl+C를 누르고 `INHIBIT confirmed`와 종료를 확인한다. 그다음 두 번째 창에서 Ctrl+C로 Bridge나 로컬 정적 서버를 종료한다. 최종적으로 서보 어댑터, USB-C 순으로 분리한다. INHIBIT 확인이 없거나 걸림·소음·정체가 발생하면 서보 어댑터를 먼저 분리한다.
+
+## 공통 시연 모드
+
+`Start-ElevSafe.ps1`을 인자 없이 실행하면 같은 위치의 고정 `scenario-map.json` 또는 아래 폴더 구성을 읽고
+Radar Emulator를 `--exhibit`로 시작합니다. Emulator의 Default record 또는
+Launchpad에서 시나리오를 한 번 선택합니다. 시연 모드의 Launchpad 선택은 버튼을 놓아도 유지됩니다.
+같은 파일을 새 PCR 세션으로 시작하려면 **Replay selected scenario**를 누릅니다.
+FPS 기본값은 20이며, 승인 후 첫 재생은 0번 프레임에서 시작합니다.
+
+시연 모드 제어 인터페이스는 `127.0.0.1:19800`의 `/v1` 경로를 사용합니다.
+런처가 매 실행마다 생성하는 인증값은 Emulator의 환경 변수로 전달됩니다.
+기존 HTTP 8000 상태 확인과 TCP 29172 레이더 패킷은 계속 사용할 수 있습니다.
+새 선택에서 Emulator가 이전 TCP 연결을 끊고 새 연결을 준비합니다. 선택·송출 상태와
+요청 번호가 분리되고, 승인 요청 번호가 현재 선택과 같을 때만 첫 프레임을 보냅니다.
+런처가 연결을 잃으면 승인 유효기간이 끝나고 Radar TCP 연결을 닫습니다.
+
+### 팀원 PC 준비
+
+Windows x64, PowerShell, Visual C++ v14 x64 Redistributable, Node.js 20 이상,
+OpenGL을 지원하는 그래픽 드라이버, ESP32의 CP210x USB Serial 드라이버와 USB 데이터
+케이블을 준비합니다. 개발 도구는 사전 빌드된 팀 패키지 실행에 필요하지 않습니다.
+동일 ESP32의 Serial IDENTITY는 `0x000202`여야 합니다. Stage 25 정식 실물 이미지는
+초기 OPEN 1300 ms, 초기 CLOSE 2350 ms를 사용합니다. 같은 IDENTITY를 사용하는 이전
+시험 이미지가 있으므로 보드의 설치 이력도 확인합니다. 이 패키지는 펌웨어를 변경하지 않습니다.
+
+공식 저장소에서 직접 준비할 때는 저장소 루트에서 `npm install --prefix deploy/bridge --ignore-scripts`로
+Bridge 의존성을 설치합니다. 팀 패키지에는 동일한 의존성이 들어 있습니다.
+
+팀 패키지와 공식 저장소는 아래와 같은 디렉터리 배치를 사용합니다.
+
+~~~text
+deploy/
+  bridge/                       기존 Bridge와 ws 8.22.1
+  relay/                        Bridge가 가져오는 transport.js, control.js
+  exhibit/
+    Start-ElevSafe.ps1
+    Start-Bridge.ps1
+    scenario-map.json
+    config.local.example.json
+    config.local.json           담당자가 별도 전달받아 넣는 설정
+    backend/elevsafe_backend.exe
+    emulator/bin/radar-emulator/radar-emulator.exe
+    emulator/bin/radar-emulator/imgui.ini
+    emulator/asset/font/fa-solid-900.ttf
+    config/r03/elevator_3rd.cfg
+    config/data/background/elevator_3rd_bg.csv
+    recordings/r03/s3-7_t01/s3-7_t01.pcr
+    recordings/r03/s4-4_t01/s4-4_t01.pcr
+~~~
+
+실제 PCR, 바이너리, cfg·맵, 토큰은 승인된 팀 내부 경로로 받습니다. 녹화 데이터와
+프로필, 개인 설정은 Git에서 제외됩니다. `config.local.example.json`을
+`config.local.json`으로 복사하고 승인된 값을 채웁니다. `comPort`를 비워 두면
+CP210x 후보가 한 대일 때만 자동 선택합니다. 그 외에는 장치 관리자에서 확인한 COM
+번호를 입력합니다. 자동 시연 모드는 Radar TCP 29172, 관제 WebSocket 8080,
+Emulator HTTP 8000, 시연 제어 포트 19800을 사용합니다.
+
+기존 승인된 `/ingest` 주소와 INGEST_KEY를 설정하면 Bridge가 반복 입력 없이 접속합니다.
+`remoteControl`은 승인된 `/control-link`와 서로 다른 Bridge·loopback 토큰이
+제공된 환경에서만 켭니다. Backend와 Bridge가 같은 파일에서 같은 loopback 토큰을 읽습니다.
+제어 경로는 기본적으로 WSS를 사용합니다. 기존 시연망에서 명시적으로 승인된 경우에만
+`allowInsecureDemo`를 사용합니다. 비공개 설정을 공개 ZIP·Git·로그에 포함하지 않습니다.
+
+### 실행과 PCR 전환
+
+전달받은 config.local.json을 deploy/exhibit 폴더에 넣으면 됩니다.
+
+시연 모드의 기본 루프 설정은 `Stop at end`입니다. 마지막 프레임은 한 번 보내고
+현재 재생은 완료됩니다. 이전 장면을 다시 보려면 `Replay selected scenario`를 눌러
+새 승인과 첫 프레임을 기다립니다. 단순 TCP 재연결과 lease 갱신은 재생을 재시작하지
+않습니다. 완료된 장면에서 위험 HOLD가 남았다면 기존 정상 전환 조건을 확인합니다.
+
+폴더를 어디에 복사하든 패키지 루트에서 PowerShell 창 두 개를 열어 각각 실행합니다.
+
+~~~powershell
+powershell.exe -NoProfile -File .\deploy\exhibit\Start-ElevSafe.ps1
+powershell.exe -NoProfile -File .\deploy\exhibit\Start-Bridge.ps1
+~~~
+
+1. 기존 배선과 전원 순서를 확인합니다. 실제 문이 닫혀 있을 때 GUI에서 S3-7 또는 S4-4를
+   선택합니다. Backend의 PID와 준비 안내가 나오면 두 물리 버튼을 함께 눌러 CLOSED를 선언합니다.
+2. 같은 설정의 다음 PCR을 선택하기 전 실제 문을 완전히 닫고 관리자 제어권을
+   해제합니다. 선택 후 이전 연결의 INHIBIT를 확인하고 CLOSED를 다시 선언합니다.
+   `ready for next replay` 이후 같은 PID가 다음 PCR 송출을 승인합니다.
+3. 다른 cfg·맵은 기존 Backend를 정상 종료하고 이번 종료의 INHIBIT와 포트 해제를
+   확인한 다음 새 PID로 시작합니다. 실제 CLOSED를 다시 선언해야 송출이 승인됩니다.
+   기능 검증용 매핑에는 3차 S3-7·S4-4와 5차 S4-5가 등록되어 있습니다.
+4. 종료할 때는 Backend 쪽 PowerShell에서 Ctrl+C를 누르고 이번 종료의
+   `INHIBIT confirmed` 메시지를 확인합니다. Bridge 창도 Ctrl+C로 종료합니다.
+   확인이 누락되거나 기구물에 이상이 있으면 서보 외부 전원을 분리합니다.
+
+### 빌드와 검증
+
+- ElevSafe 통합 기준은 `43ffd85ee22f88bf49e3b1bc177b083d71230706`입니다.
+  VS 2022 Developer PowerShell에서 루트 CMake를 Release x64로 빌드하고
+  `ctest --test-dir <build> -C Release --output-on-failure`를 실행합니다.
+  `node --test deploy/exhibit/scenarios.test.js`로 시나리오 매핑과 전환 보호를 검사합니다.
+- Radar Tools 포크 기준은 `35900c37d5d877e40a9ae7235bcefd8ab59dd36c`입니다.
+  시연 모드 변경을 포함해 `MSBuild .\sg-radar-tools.slnx /p:Configuration=Release /p:Platform=x64`로
+  빌드합니다. 이 두 버전은 `/v1` 송출 승인 계약을 함께 제공해야 합니다.
+- 기존 명시 인자 실행과 Bridge 표시 전용 모드는 이 문서의 앞 절과 동일합니다.
+  물리 전원과 학교 접속은 운영자가 모형 옆에 있는 별도 검증에서 확인합니다.
+
+### 가상 문으로 시연 검증
+
+시연 패키지 루트에서 각 명령을 별도의 PowerShell에서 실행합니다.
+
+~~~powershell
+powershell.exe -NoProfile -File .\deploy\exhibit\Start-ElevSafe.ps1 -Virtual
+powershell.exe -NoProfile -File .\deploy\exhibit\Start-Bridge.ps1
+~~~
+
+가상 모드에서는 COM이나 ESP32가 필요 없습니다. 새 시나리오를 선택하기 전에 화면의
+가상 문 CLOSED를 확인하고 관리자 탭을 닫아 제어권을 해제합니다. 동일 프로필의
+정상 INHIBIT 뒤에는 가상 장치만 CLOSED를 자동으로 재선언합니다. COM을 사용하는
+실물 모드는 인자 없이 실행하며, 실제 CLOSED 확인과 버튼 선언을 유지합니다.
+C의 위험 HOLD가 활성화된 상태에서 같은 프로필을 선택하면 기존 연결은 INHIBIT되고
+새 PCR은 대기합니다. 가상 문이 CLOSED이고 관제 위험 표시와 관리자 제어권이 해제된
+때에 전환하세요. 화면에 Frame N/A가 남으면 승인 로그를 확인한 뒤 기존 런처를 정상
+종료하고 시험을 다시 준비합니다.
+자동 관리 모드의 초기 동기화는 B의 방향만 나타나는 OPENING/CLOSING을 기다리고,
+확인된 OPEN/CLOSED 끝점으로 이동합니다. 일반 문 제어와 기존 명시 인자 실행은 그대로입니다.
+
+### Windows 가상 시연 확인
+
+S3-7 → S4-4 → S3-7 → S4-5 → S3-7 순서로 Windows GUI에서 검증했습니다.
+같은 회차는 PID를 유지하며, 다른 cfg·맵으로 갈 때는 새 INHIBIT 응답 이후 PID가
+교체됩니다. 각 PCR은 승인 뒤 첫 프레임부터 송출합니다. Bridge는 새 Backend에
+자동으로 재연결합니다.
+
+검증 Windows에서는 연결 전단의 일시적 Winsock `EFAULT`가 관측됐습니다.
+상태 조회, 같은 epoch 승인 갱신, 그리고 전송 전 연결 단계에서 실패한 제어 요청만
+700ms 전체 기한 안에 최대 다섯 번 시도합니다. 승인과 INHIBIT 검사는
+그대로 유지합니다. 계속 실패하면 Emulator 승인 상태, Backend 종료 및 포트 점유를
+확인합니다.
+
+### 팀원이 PCR과 설정을 등록하는 방법
+
+1. ElevSafe와 jin-1031 Radar Tools 포크를 최신화합니다. 시연 런타임 변경이 반영된
+   두 소스를 짝지어 사용하며, Radar Tools는 --exhibit 및 /v1 승인 프로토콜을 지원해야 합니다.
+   운영 패키지에는 빌드한 두 저장소의 커밋과 바이너리 SHA-256을 함께 기록합니다.
+2. PCR을 예를 들어 recordings/r05/s4-5_t04/s4-5_t04.pcr에 둡니다. 실제 녹화 회차와
+   배경 맵 출처를 확인해 config/r05/elevator_5th.cfg와 대응 CSV를 배치합니다.
+   cfg의 background.map_path는 cfg가 있는 폴더부터 해석합니다.
+3. 각각 Get-FileHash -Algorithm SHA256 -LiteralPath <파일>로 해시를 계산합니다.
+   scenario-map.json의 r05/s4-5_t04 항목을 예시로 복사합니다. ID와 각 파일의 상대 경로,
+   PCR·cfg·배경 맵 SHA-256을 실제 값으로 바꿉니다. 같은 파일 이름이라도 회차별 폴더와 ID로 구분합니다.
+4. cfg 선택은 프로필로 고정합니다. 현재 검증 매핑은 B의 방향 뒤집힘 필터가 포함된 최신
+   공식 cfg를 사용합니다. 이전 Stage 24 실물 cfg는 해시가 다르므로 섞어 쓰지 않습니다.
+   Source checkout에서는 signal_processing/config 아래 공식 cfg를 복사하고
+   데이터 담당자가 제공한 회차별 CSV와 조합합니다. 기존 실물 프로필을 사용하려면
+   별도 경로와 새 항목으로 등록합니다.
+5. 운영 환경에서는 팀 승인 경로로 전달받은 config.local.json을 deploy/exhibit에 둡니다.
+   실물의 COM 번호가 다르면 comPort를 맞춥니다. 학교 관제에서 Bridge 연결과
+   관리자 제어 가능 상태를 확인한 뒤 OPEN/HOLD/CLOSE를 시험합니다.
+   전환 후 연결이 돌아오지 않으면 이전 Backend가 종료됐는지, WebSocket 8080과
+   Radar 29172가 다른 프로그램에 점유됐는지 확인합니다. INHIBIT가 확인되지 않으면
+   다음 재생을 시작하기 전에 원인을 확인합니다. 실물은 서보 전원을 분리합니다.
+
+### 폴더로 cfg와 배경 맵 자동 적용
+
+기존 scenario-map.json이 있는 패키지는 고정 매핑과 사전 등록 SHA-256 검사를 계속 사용합니다.
+새 폴더 방식은 맵이 없는 **별도 패키지**에서 같은 Start-ElevSafe.ps1로 자동 활성화합니다.
+
+- PCR이 있는 폴더에서 시작해 recordings/까지 올라가며 가장 가까운 cfg를 사용합니다.
+  해당 폴더의 cfg가 여러 개이거나 상위에도 cfg가 없으면 시작을 거부합니다.
+- cfg의 기존 파일명을 유지할 수 있습니다. background.map_path는 패키지 내부의 상대 경로여야
+  하며, 파일명 추정 없이 cfg에서 읽습니다. 외부 경로·링크·junction은 거부합니다.
+- 올바른 폴더에 PCR을 복사한 뒤 런처를 다시 실행하면 기존 Emulator 전체 목록에서 선택할 수
+  있습니다. 실행 중 추가한 PCR은 다음 실행부터 사용합니다. 회차별 번호 규칙은 없습니다.
+- 실행 전에 PCR·cfg·배경 맵을 .runtime 아래에 복사하고 해시와 원본의 복사 중 변경 여부를
+  확인합니다. 실행 중 원본을 편집해도 현재 복사본에는 반영되지 않습니다. 승인 전에 복사본의
+  해시를 다시 검사합니다. cfg와 배경 맵의 해시 조합으로 Backend 재사용 여부를 결정합니다.
+- 폴더 방식의 해시는 **실행 시작 시 읽은 파일의 일관성**을 확인합니다. 사전 승인된 파일과의
+  비교가 필요한 공식 패키지에는 기존 고정 매핑을 사용합니다. .runtime을 직접 편집하지 마세요.
+- 정상 종료 시 Backend의 INHIBIT 응답과 종료, Emulator 종료를 확인한 뒤 해당 실행의
+  `.runtime/folder-*` 복사본을 지웁니다. 초기 복사나 검증에 실패해도 생성 중이던 복사본을 지웁니다.
+- 강제 종료 또는 종료 확인 실패 후에는 복사본이 남을 수 있습니다. 다음 실행은 새 복사본을
+  사용합니다. 이전 복사본은 해당 Backend와 Emulator가 모두 종료된 것을 확인한 뒤 정리합니다.
+
+```text
+deploy/exhibit/
+  recordings/
+    r03/
+      elevator_3rd.cfg
+      s3-7_t01/s3-7_t01.pcr
+      s4-4_t01/s4-4_t01.pcr
+    r05/
+      elevator_5th.cfg
+      s4-5_t04/s4-5_t04.pcr
+    data/background/
+      elevator_3rd_bg.csv
+      elevator_5th_bg.csv
+```
+
+이 예시에서 cfg는 ../data/background/ 아래의 맵을 참조합니다. 다른 프로필이 필요한
+하위 폴더에는 개별 cfg를 둘 수 있습니다. 표준 시작 방법과 정상 종료 순서는 동일합니다.

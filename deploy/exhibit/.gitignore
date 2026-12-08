@@ -1,0 +1,6 @@
+/config.local.json
+/.runtime/
+/backend/
+/emulator/
+/recordings/
+/config/

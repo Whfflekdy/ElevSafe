@@ -1,0 +1,10 @@
+{
+  "comPort": "",
+  "ingestEndpoint": "",
+  "ingestKey": "",
+  "remoteControl": false,
+  "controlLocalToken": "",
+  "controlBridgeToken": "",
+  "controlRemoteUrl": "",
+  "allowInsecureDemo": false
+}

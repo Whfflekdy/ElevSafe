@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "r03/s3-7_t01",
+      "name": "3차 S3-7",
+      "round": 3,
+      "pcr": "recordings/r03/s3-7_t01/s3-7_t01.pcr",
+      "pcrSha256": "2D7CA5D6B5B9F778C88521D4402C622D00938332C2CBC4A665F485431750E7A1",
+      "cfg": "config/r03/elevator_3rd.cfg",
+      "cfgSha256": "C939FED366998B9730375F1A1F8224BEDAEA36458887462E3C7544877E99937F",
+      "background": "config/data/background/elevator_3rd_bg.csv",
+      "backgroundSha256": "093FC5EFDBD0C1B926DAC0AFA5D4A2D4E74BE545AD8775B3CE824A0A96DBD525"
+    },
+    {
+      "id": "r03/s4-4_t01",
+      "name": "3차 S4-4",
+      "round": 3,
+      "pcr": "recordings/r03/s4-4_t01/s4-4_t01.pcr",
+      "pcrSha256": "BCF62E5BFD6CD3C5B75F48CA90225ED31A50175E49808957ED64A0870C046509",
+      "cfg": "config/r03/elevator_3rd.cfg",
+      "cfgSha256": "C939FED366998B9730375F1A1F8224BEDAEA36458887462E3C7544877E99937F",
+      "background": "config/data/background/elevator_3rd_bg.csv",
+      "backgroundSha256": "093FC5EFDBD0C1B926DAC0AFA5D4A2D4E74BE545AD8775B3CE824A0A96DBD525"
+    },
+    {
+      "id": "r05/s4-5_t04",
+      "name": "5차 S4-5 — 숙임",
+      "round": 5,
+      "pcr": "recordings/r05/s4-5_t04/s4-5_t04.pcr",
+      "pcrSha256": "E8F1FC749B47C4142C029223DD0B30D279356D94BA766602DDD5F573FC297D1B",
+      "cfg": "config/r05/elevator_5th.cfg",
+      "cfgSha256": "C23FB2C2A591687A5140BC79292C2C9C974DF40BCC7F3FFCC5E55BAB809F66F5",
+      "background": "config/data/background/elevator_5th_bg.csv",
+      "backgroundSha256": "F5F32553E5DFA806E1DA59DBE823A8056B68B3765BDC0F1AF857DF1E5F6538E4"
+    }
+  ]
+}

@@ -15,7 +15,7 @@ class HardwareBridge
   public:
     using Ticket = std::uint64_t;
     enum class InhibitState { Idle, Pending, Confirmed, Unconfirmed };
-    void requestInhibit();
+    void requestInhibit(bool renewConfirmation = false);
     void disarmInitialSync();
     bool prepareReplayDeclaration();
     bool takeReplayDeclaration();
@@ -39,7 +39,7 @@ class HardwareBridge
         std::uint64_t failedGeneration{};
     };
     explicit HardwareBridge(std::unique_ptr<Transport>, bool feedback = false);
-    HardwareBridge(std::unique_ptr<Transport>, FeedbackMode, bool initialSync = false);
+    HardwareBridge(std::unique_ptr<Transport>, FeedbackMode, bool initialSync = false, bool virtualReplay = false);
     std::optional<Ticket> submitFeedback(Command, Source, std::optional<Ticket> replace = {});
     std::optional<Ticket> submitFeedback(Command, Source, std::optional<Ticket>, Authorization);
     bool timedFeedback() const;
@@ -71,6 +71,7 @@ class HardwareBridge
     std::unique_ptr<Transport> transport_;
     const FeedbackMode mode_;
     const bool feedbackEnabled_;
+    const bool virtualReplay_;
     enum class ReplayDeclaration { None, Waiting, Confirmed };
     bool initialSync_;
     ReplayDeclaration replayDeclaration_{};

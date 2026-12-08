@@ -49,6 +49,14 @@ B의 `radar_pipeline`·`build_background` 도구는 [B 독립 빌드](signal_pro
 D Frontend는 [기존 npm 빌드](frontend/README.md)를 사용하며, C Tracking과 D는 루트 CMake 대상에 포함하지 않습니다.
 테스트에서 발생하는 기존 Winsock 10014는 별도 조사 중인 문제이며 테스트를 제외하지 않습니다.
 
+## 경진대회 시연 실행
+
+[Radar Emulator 시나리오 자동 전환과 팀원용 실행 안내](deploy/exhibit/RUNBOOK.md)를 참고하세요.
+`Start-ElevSafe.ps1 -Virtual`로 COM 포트 없이 가상 문을 실행할 수 있습니다.
+가상 문과 실물 Exhibit는 같은 시나리오 매핑을 사용합니다. 운영 패키지의 PCR, 배경 맵과
+비공개 학교 연결 설정은 팀 승인 경로로 준비합니다.
+시연 모드의 PCR은 마지막 프레임에서 멈춥니다. 같은 PCR을 다시 보려면 Emulator에서 해당 시나리오를 다시 선택하세요.
+
 ## 공통 좌표계
 
 - 원점: 문턱 띠(캐빈 문턱 + 승강장 문턱, 24cm)의 가운데 바닥 (= 문이 닫히는 선)
