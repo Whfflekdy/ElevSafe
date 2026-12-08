@@ -26,7 +26,7 @@ Message Controller::status(Type type) const
     if (timed() && type == Type::Status)
     {
         m.device = device_;
-        m.firmware = settings_.estimatedCloseTravel ? exhibitFirmwareVersion : firmwareVersion;
+        m.firmware = reportedFirmwareVersion();
         m.flags = demoCapable() ? identity(Type::Identity, 0).flags :
             TimedEstimate | (armed_ ? Recovered : 0u) | (pwmBuild_ ? PwmBuild : 0u);
     }
@@ -258,18 +258,20 @@ bool Controller::measuredFollowCapable() const
         device_ == Device::Esp32Wroom32E && pwmBuild_;
 }
 
+Id Controller::reportedFirmwareVersion() const
+{
+    if (measuredFollowCapable()) return measuredFollowFirmwareVersion;
+    return settings_.estimatedCloseTravel ? exhibitFirmwareVersion : firmwareVersion;
+}
+
 Message Controller::identity(Type type, Id id) const
 {
     auto m = status(type);
     m.id = id;
     m.device = device_;
-    m.firmware = settings_.estimatedCloseTravel ? exhibitFirmwareVersion : firmwareVersion;
+    m.firmware = reportedFirmwareVersion();
     m.flags = CanInhibit;
-    if (measuredFollowCapable())
-    {
-        m.firmware = measuredFollowFirmwareVersion;
-        m.flags |= CanMeasuredFollow;
-    }
+    if (measuredFollowCapable()) m.flags |= CanMeasuredFollow;
     if (pwmBuild_) m.flags |= PwmBuild;
     if (timed()) m.flags |= TimedEstimate;
     if (armed_) m.flags |= Recovered;

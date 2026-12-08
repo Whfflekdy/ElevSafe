@@ -49,6 +49,7 @@ class Controller
         return settings_.estimatedCloseTravel && demoEnabled_ && armed_ && state_ == State::Open;
     }
     Message status(Type type = Type::Status) const;
+    Id reportedFirmwareVersion() const;
     Output output() const;
     Millis motionDuration() const;
     unsigned starts() const
