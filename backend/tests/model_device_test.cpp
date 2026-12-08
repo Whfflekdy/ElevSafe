@@ -1361,7 +1361,10 @@ void exhibitVersion()
         controller.receive(29, {Type::Command, 9, 1, 1, Command::Open, Source::Local});
         check(controller.output().drive == Drive::Off, "no motion before version-gated host enable");
         controller.receive(30, {Type::EnableDemo, 9, 1});
-        check(controller.status().firmware == expected, "STATUS matches IDENTITY version");
+        const auto statusWire = encode(controller.status());
+        const auto status = decode(statusWire.view().substr(0, statusWire.size - 1));
+        check(status && status->firmware == expected && !(status->flags & CanMeasuredFollow),
+              "legacy STATUS matches IDENTITY version without measured follow");
         controller.receive(31, {Type::Command, 9, 1, 2, Command::Open, Source::Auto});
         check(controller.output().drive == Drive::Off && rows.back().reason == Reason::Blocked,
               "physical AUTO OPEN remains blocked");
@@ -1778,8 +1781,17 @@ void measuredFollowSerial()
     };
     board.sample(0, {});
     board.sample(30, {});
+    const auto checkVersionedResponse = [&](Type type, Id id, bool inhibited) {
+        const auto reply = roundTrip(rows.back());
+        check(reply && reply->type == type && reply->id == id && reply->boot == 9 && reply->session == 1 &&
+              reply->device == Device::Esp32Wroom32E && reply->firmware == measuredFollowFirmwareVersion &&
+              (reply->flags & CanMeasuredFollow) && bool(reply->flags & InhibitLatched) == inhibited,
+              "Exhibit Serial response round trips with the same firmware, capability and session");
+    };
     send(31, {Type::Hello, 9, 1});
+    checkVersionedResponse(Type::Status, 0, false);
     send(32, {Type::Identify, 9, 1});
+    checkVersionedResponse(Type::Identity, 0, false);
     auto identity = roundTrip(rows.back());
     check(identity && identity->firmware == measuredFollowFirmwareVersion &&
           (identity->flags & CanMeasuredFollow) && !(identity->flags & MotionReady), "new capability is not readiness");
@@ -1791,10 +1803,14 @@ void measuredFollowSerial()
     send(34, {Type::Command, 9, 1, 1, Command::Open, Source::MeasuredFollow});
     check(board.output().drive == Drive::Off && rows.back().reason == Reason::Blocked, "ordinary mode cannot follow");
     send(35, {Type::Inhibit, 9, 1, 2});
+    checkVersionedResponse(Type::Inhibited, 2, true);
+    send(35, {Type::Ping, 9, 1});
+    checkVersionedResponse(Type::Status, 0, true);
     check(board.declareInitialPosition(Drive::Close), "redeclare after INHIBIT");
     Message enable{Type::EnableDemo, 9, 1};
     enable.flags = ArmInitialSync | ArmMeasuredFollow;
     send(36, enable);
+    checkVersionedResponse(Type::Status, 0, false);
     send(37, {Type::Command, 9, 2, 3, Command::Open, Source::MeasuredFollow});
     check(board.output().drive == Drive::Off, "wrong Serial session rejected");
     send(38, {Type::Command, 9, 1, 3, Command::Open, Source::Auto});

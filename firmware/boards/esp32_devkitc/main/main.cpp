@@ -322,7 +322,7 @@ public:
     }
 
 #if ELEVSAFE_UART_DIAGNOSTICS
-    void captureDiagnostic(Millis now, const Message& status)
+    void captureDiagnostic(Millis now, const Message& status, Id firmware)
     {
         if (diagnostic_) return;
         // Out-of-session IDENTITY is valid on the wire and ignored by the production Backend.
@@ -336,8 +336,10 @@ public:
         row.command = Command::None;
         row.source = Source::None;
         row.device = Device::Esp32Wroom32E;
-        row.firmware = firmwareVersion;
+        row.firmware = firmware;
         row.flags = 0;
+        if (exhibitDemo && status.type == Type::Inhibited && fault_ == UartFault::None)
+            row.active = uxTaskGetStackHighWaterMark(nullptr); // ESP-IDF reports bytes.
         if (fault_ == UartFault::None) return;
 
         // Timing uses 100-us units. Keep the original fault record intact.
@@ -444,7 +446,7 @@ struct DeviceIo
             [&](const Message& reply) {
                 io.serial.enqueue(reply);
 #if ELEVSAFE_UART_DIAGNOSTICS
-                if (reply.type == Type::Inhibited) io.serial.captureDiagnostic(nowMs(), reply);
+                if (reply.type == Type::Inhibited) io.serial.captureDiagnostic(nowMs(), reply, reply.firmware);
 #endif
             })) restartDisarmed();
     }
@@ -489,14 +491,6 @@ extern "C" void app_main()
     static DeviceIo io;
     if (!io.servo.stop(nowMs())) restartDisarmed();
     io.serial.configure();
-#if ELEVSAFE_UART_DIAGNOSTICS
-    // This reports the application reset reason before the first HELLO on a reboot.
-    Message startup{Type::Identity, boot, 0, 0xc0000000u | Id(esp_reset_reason())};
-    startup.device = Device::Esp32Wroom32E;
-    startup.firmware = firmwareVersion;
-    io.serial.enqueue(startup);
-#endif
-
     configureWatchdog();
     static Controller controller(boot, {.integratedDemo =
 #if CONFIG_ELEVSAFE_INTEGRATED_DEMO || (CONFIG_ELEVSAFE_EXHIBIT_DEMO && CONFIG_ELEVSAFE_TIMED_CALIBRATED)
@@ -511,6 +505,13 @@ extern "C" void app_main()
                                      .measuredFollow = exhibitDemo},
                                  DeviceIo::send, &io,
                                  true, Device::Esp32Wroom32E, pwmBuild);
+#if ELEVSAFE_UART_DIAGNOSTICS
+    // This reports the application reset reason before the first HELLO on a reboot.
+    Message startup{Type::Identity, boot, 0, 0xc0000000u | Id(esp_reset_reason())};
+    startup.device = Device::Esp32Wroom32E;
+    startup.firmware = controller.reportedFirmwareVersion();
+    io.serial.enqueue(startup);
+#endif
     InitialGesture gesture;
     Millis nextHello{};
     std::optional<Millis> recoverySince;
@@ -519,7 +520,7 @@ extern "C" void app_main()
     const auto disconnect = [&](Millis now, bool uartFault) {
         if (!io.servo.stop(now)) restartDisarmed();
 #if ELEVSAFE_UART_DIAGNOSTICS
-        if (uartFault) io.serial.captureDiagnostic(now, controller.status());
+        if (uartFault) io.serial.captureDiagnostic(now, controller.status(), controller.reportedFirmwareVersion());
 #endif
         io.serial.clear(uartFault);
         if (uartFault) controller.disconnect();
