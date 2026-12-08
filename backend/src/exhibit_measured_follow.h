@@ -30,6 +30,7 @@ namespace elevsafe::model
         {
             pause();
             waitForClosed_ = true;
+            std::osyncstream(std::cerr) << "[measured-follow] automatic CLOSE estimated; waiting for measured CLOSED\n";
         }
 
         void revoke()
@@ -70,7 +71,11 @@ namespace elevsafe::model
         std::optional<Door::Command> target(Door::State state)
         {
             if (!endpoint_ || count_ < 3) return {};
-            if (*endpoint_ == RadarState::CLOSED) waitForClosed_ = false;
+            if (waitForClosed_ && *endpoint_ == RadarState::CLOSED)
+            {
+                waitForClosed_ = false;
+                std::osyncstream(std::cerr) << "[measured-follow] measured CLOSED confirmed; next OPEN eligible\n";
+            }
             if (!waitForClosed_ && *endpoint_ == RadarState::OPEN && state == Door::State::Closed) return Door::Command::Open;
             if (*endpoint_ == RadarState::CLOSED && state == Door::State::Open) return Door::Command::Close;
             return {};
