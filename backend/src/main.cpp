@@ -82,7 +82,7 @@ namespace
                      "       [--radar-reconnect [--radar-reconnect-eof] [--radar-idle-timeout-ms N]] (numeric radar IP only)\n"
                      "       [--emulator-door-sim] (Radar TCP, numeric IP, --signal-config --websocket, loopback WS)\n"
                      "       [--model-feedback-virtual | --model-virtual | --model-serial COMn] (requires --emulator-door-sim; device diagnostics only)\n"
-                     "       [--exhibit-measured-door-follow] (managed Exhibit Virtual only)\n"
+                     "       [--exhibit-measured-door-follow] (managed Exhibit Virtual or compatible ESP32 Serial)\n"
                      "       [--exhibit-initial-sync] (explicit new Radar Emulator replay, requires Exhibit)\n"
                      "       [--emulator-auto-cycle] (requires --emulator-door-sim; one virtual arrival per process)\n"
                      "       [--websocket] [--ws-bind IP] [--ws-port PORT]\n"
@@ -618,11 +618,11 @@ int main(int argc, char** argv)
     }
     const char* followLease = std::getenv("ELEVSAFE_EXHIBIT_FOLLOW_LEASE");
     const char* launcherStop = std::getenv("ELEVSAFE_EXHIBIT_STOP_FILE");
-    if (measuredFollowEnabled && (!exhibitDemo || modelPort || !exhibitInitialSync || !reconnectEnabled ||
+    if (measuredFollowEnabled && (!exhibitDemo || !exhibitInitialSync || !reconnectEnabled ||
         !launcherStop || !*launcherStop || !followLease || !*followLease ||
-        !std::getenv("ELEVSAFE_EXHIBIT_VIRTUAL_REPLAY")))
+        (!modelPort && !std::getenv("ELEVSAFE_EXHIBIT_VIRTUAL_REPLAY"))))
     {
-        std::cerr << "--exhibit-measured-door-follow requires the managed Exhibit Virtual launcher\n";
+        std::cerr << "--exhibit-measured-door-follow requires the managed Exhibit launcher (Virtual or compatible Serial)\n";
         return 2;
     }
     if (timedFeedback && modelPort && emulatorAutoCycle)
@@ -788,7 +788,8 @@ int main(int argc, char** argv)
         {
             using Mode = model::HardwareBridge::FeedbackMode;
             if (modelPort)
-                device = std::make_unique<model::HardwareBridge>(model::serialTransport(*modelPort), exhibitDemo ? Mode::ExhibitSerial : Mode::TimedSerial, exhibitInitialSync);
+                device = std::make_unique<model::HardwareBridge>(model::serialTransport(*modelPort), exhibitDemo ? Mode::ExhibitSerial : Mode::TimedSerial, exhibitInitialSync,
+                    false, measuredFollowEnabled);
             else
                 device = std::make_unique<model::HardwareBridge>(std::make_unique<model::VirtualTransport>(
                     model::Settings{.integratedDemo = true,
@@ -926,6 +927,8 @@ int main(int argc, char** argv)
                 if (feedbackDoor)
                 {
                     feedbackDoor->poll(now);
+                    if (device->incompatibleMeasuredFollow())
+                        throw std::runtime_error("Serial measured door follow requires Exhibit firmware 0x000203 and CanMeasuredFollow. Use the matching pair or run without the option.");
                     if (initialSync.pending())
                     {
                         const bool ready = feedbackDoor->state() != Door::State::Unknown;

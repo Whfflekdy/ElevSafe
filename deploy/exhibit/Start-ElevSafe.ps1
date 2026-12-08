@@ -13,7 +13,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ($PSCmdlet.ParameterSetName -eq 'Auto') {
-    if ($MeasuredDoorFollow -and !$Virtual) { throw '-MeasuredDoorFollow requires -Virtual.' }
     $node = Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $version = & $node.Source --version
     if ($LASTEXITCODE -ne 0 -or $version -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 20) {

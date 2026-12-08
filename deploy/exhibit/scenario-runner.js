@@ -128,7 +128,7 @@ async function requestWithRetry(route, method, send, log = console.warn) {
 }
 
 async function main(root, { virtual = false, virtualReplay = virtual, measuredDoorFollow = false } = {}) {
-  if (measuredDoorFollow && (!virtual || !virtualReplay)) throw Error("Measured door follow requires managed Virtual Door.");
+  if (measuredDoorFollow && virtual && !virtualReplay) throw Error('Virtual measured door follow requires managed replay.');
   const hasMap = await fs.lstat(path.join(root, 'scenario-map.json')).then(() => true, error => {
     if (error.code === 'ENOENT') return false;
     throw error;

@@ -44,6 +44,8 @@ class HardwareBridge
     std::optional<Ticket> submitFeedback(Command, Source, std::optional<Ticket> replace = {});
     std::optional<Ticket> submitFeedback(Command, Source, std::optional<Ticket>, Authorization);
     bool timedFeedback() const;
+    bool serialMeasuredFollow() const { return measuredFollow_ && mode_ == FeedbackMode::ExhibitSerial; }
+    bool incompatibleMeasuredFollow() const;
     bool mockTimedFeedback() const { return mode_ == FeedbackMode::TimedVirtual || mode_ == FeedbackMode::ExhibitVirtual; }
     bool exhibitFeedback() const { return mode_ == FeedbackMode::ExhibitSerial || mode_ == FeedbackMode::ExhibitVirtual; }
     Feedback drainFeedback();
@@ -65,6 +67,7 @@ class HardwareBridge
         Authorization authorization;
     };
     void run() noexcept;
+    bool compatibleFirmware(const Message&) const;
     void setReady(bool);
     void report(Ticket, std::optional<Message>);
     void reportLocked(Result);

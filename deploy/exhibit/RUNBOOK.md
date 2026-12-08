@@ -246,11 +246,19 @@ deploy/exhibit/
 이 예시에서 cfg는 ../data/background/ 아래의 맵을 참조합니다. 다른 프로필이 필요한
 하위 폴더에는 개별 cfg를 둘 수 있습니다. 표준 시작 방법과 정상 종료 순서는 동일합니다.
 
-### 가상 문 레이더 추종 실험
+### 모형 문 레이더 추종 실험
 
-승인된 관리형 시연에서만 가상 문에 적용합니다. 같은 패키지에서 기존 모드는
-Start-ElevSafe.ps1 -Virtual, 실험은 Start-ElevSafe.ps1 -Virtual -MeasuredDoorFollow로 실행합니다.
-두 경우 모두 Start-Bridge.ps1의 기존 로컬 관제 실행 방법을 사용합니다.
+승인된 관리형 시연에서만 실험 옵션을 사용할 수 있습니다. 아래 명령 중 하나를 선택합니다.
+
+| 실행 순서 | PowerShell 명령 |
+| --- | --- |
+| 기존 Virtual | `.\deploy\exhibit\Start-ElevSafe.ps1 -Virtual` |
+| B 추종 Virtual | `.\deploy\exhibit\Start-ElevSafe.ps1 -Virtual -MeasuredDoorFollow` |
+| 기존 Serial | `.\deploy\exhibit\Start-ElevSafe.ps1` |
+| B 추종 Serial | `.\deploy\exhibit\Start-ElevSafe.ps1 -MeasuredDoorFollow` |
+
+두 Serial 모드는 config.local.json의 comPort 설정과 기존 CLOSED 선언 절차를 사용합니다.
+관제 실행은 모든 모드에서 동일합니다.
 
 - 최초 동기화는 그대로 진행합니다. 이후 연속 관측한 B의 OPEN/CLOSED만 일반 개폐 목표로
   사용하며, 전이·UNKNOWN·오래된 관측은 새 추종 명령을 만들지 않습니다.
@@ -259,4 +267,7 @@ Start-ElevSafe.ps1 -Virtual, 실험은 Start-ElevSafe.ps1 -Virtual -MeasuredDoor
   버튼 해제는 물리 HOLD에만 적용됩니다. 원격 및 로컬 관제의 HOLD에는 후속 명령이 필요합니다.
 - Emulator에서 승인 또는 갱신에 성공한 현재 epoch를 런처가 제한된 수명의 실행 파일로
   전달합니다. Backend가 처리 가능한 장치 세션과 신선한 Radar 관측을 다시 확인합니다.
-- Serial과 일반 실행에서는 실험 옵션을 사용할 수 없습니다.
+- Serial 추종은 Exhibit 펌웨어 0x000203과 CanMeasuredFollow가 필요합니다. 0x000202는
+  새 Backend의 기존 Serial 모드에서 사용할 수 있습니다. 구 Backend와 0x000203은 지원하지 않습니다.
+- Backend가 재생 권한과 관측을 확인합니다. ESP32는 관리형 런처의 옵션이 켠 장치 권한과
+  현재 Serial 세션을 확인합니다. 일반 AUTO OPEN과 비관리형 실행은 계속 거부합니다.

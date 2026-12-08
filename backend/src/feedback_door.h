@@ -176,7 +176,8 @@ namespace elevsafe::model
         {
             if (busyForMeasuredFollow() || !authorization.valid()) return false;
             authorization.measuredFollow = true;
-            return submit(command, Mode::Auto, Source::Auto, std::move(authorization));
+            return submit(command, Mode::Auto,
+                bridge_.serialMeasuredFollow() ? Source::MeasuredFollow : Source::Auto, std::move(authorization));
         }
         bool endRadar(bool prepareReplay = false)
         {

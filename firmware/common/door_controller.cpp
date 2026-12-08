@@ -60,6 +60,7 @@ void Controller::inhibit(State state, Reason why)
     armed_ = false;
     demoEnabled_ = false;
     syncEnabled_ = false;
+    measuredFollowEnabled_ = false;
     buttonsReleased_ = false;
     exhibitOpenSince_.reset();
     exhibitHoldSent_ = false;
@@ -251,6 +252,12 @@ void Controller::reportDemo(Type type, const Message& request)
     send(m);
 }
 
+bool Controller::measuredFollowCapable() const
+{
+    return settings_.measuredFollow && settings_.exhibitDemo && demoCapable() &&
+        device_ == Device::Esp32Wroom32E && pwmBuild_;
+}
+
 Message Controller::identity(Type type, Id id) const
 {
     auto m = status(type);
@@ -258,6 +265,11 @@ Message Controller::identity(Type type, Id id) const
     m.device = device_;
     m.firmware = settings_.estimatedCloseTravel ? exhibitFirmwareVersion : firmwareVersion;
     m.flags = CanInhibit;
+    if (measuredFollowCapable())
+    {
+        m.firmware = measuredFollowFirmwareVersion;
+        m.flags |= CanMeasuredFollow;
+    }
     if (pwmBuild_) m.flags |= PwmBuild;
     if (timed()) m.flags |= TimedEstimate;
     if (armed_) m.flags |= Recovered;
@@ -309,6 +321,7 @@ void Controller::receive(Millis now, const Message &req)
             {
                 buttonsReleased_ = false;
                 syncEnabled_ = settings_.exhibitDemo && (req.flags & ArmInitialSync);
+                measuredFollowEnabled_ = measuredFollowCapable() && (req.flags & ArmMeasuredFollow);
             }
             demoEnabled_ = true;
             send(identity(Type::Identity, 0));
@@ -336,7 +349,9 @@ void Controller::receive(Millis now, const Message &req)
     if (req.type != Type::Command)
         return;
     const bool sync = initialSyncSource(req.source);
-    if ((sync && (!syncEnabled_ || (req.command != Command::Open && req.command != Command::Close))) ||
+    const bool measured = req.source == Source::MeasuredFollow;
+    if ((measured && (!demoEnabled_ || !measuredFollowEnabled_ || !qualified_ ||
+            (req.command != Command::Open && req.command != Command::Close))) || (sync && (!syncEnabled_ || (req.command != Command::Open && req.command != Command::Close))) ||
         (demoCapable() && !demoEnabled_) || (timed() && !demoEnabled_ && req.source != Source::Local) ||
         (demoEnabled_ && device_ == Device::Esp32Wroom32E && req.source == Source::Auto &&
          (!settings_.exhibitDemo || req.command == Command::Open)))
@@ -382,6 +397,11 @@ void Controller::receive(Millis now, const Message &req)
         m.reason = Reason::Blocked;
         history_[req.id % history_.size()] = {req, m};
         send(m);
+        return;
+    }
+    if (measured && active_)
+    {
+        reject(req, Reason::Blocked);
         return;
     }
     const auto normalDuration = req.command == Command::Close && settings_.estimatedCloseTravel
