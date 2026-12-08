@@ -338,6 +338,8 @@ public:
         row.device = Device::Esp32Wroom32E;
         row.firmware = firmware;
         row.flags = 0;
+        if (exhibitDemo && status.type == Type::Inhibited && fault_ == UartFault::None)
+            row.active = uxTaskGetStackHighWaterMark(nullptr); // ESP-IDF reports bytes.
         if (fault_ == UartFault::None) return;
 
         // Timing uses 100-us units. Keep the original fault record intact.

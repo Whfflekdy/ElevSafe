@@ -18,10 +18,10 @@ Activate ESP-IDF **v5.5.6** and use a fresh build directory. From this board dir
 ~~~powershell
 $exhibitConfig = Join-Path (Get-Location) 'build-exhibit/sdkconfig'
 idf.py -B build-exhibit -D "SDKCONFIG=$exhibitConfig" -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.exhibit' -D ELEVSAFE_UART_DIAGNOSTICS=ON -D ELEVSAFE_UART_OTHER_CORE=ON build
-Select-String -Path build-exhibit/sdkconfig -Pattern '^CONFIG_ELEVSAFE_EXHIBIT_DEMO=y','^CONFIG_UART_ISR_IN_IRAM=y'
+Select-String -Path build-exhibit/sdkconfig -Pattern '^CONFIG_ELEVSAFE_EXHIBIT_DEMO=y','^CONFIG_UART_ISR_IN_IRAM=y','^CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144$'
 ~~~
 
-Use ESP32 target and the supplied Exhibit defaults. The shared [door timing header](../../common/door_timing.h) sets CLOSED 1000µs, OPEN 2500µs, 2680ms opening and 2350ms closing. Legacy `CONFIG_ELEVSAFE_TIMED_*` pulse and travel values apply to the separate timed bench profile. The unmodified default profile keeps servo output disabled.
+Use ESP32 target and the supplied Exhibit defaults. The shared [door timing header](../../common/door_timing.h) sets CLOSED 1000µs, OPEN 2500µs, 2680ms opening and 2350ms closing. Legacy `CONFIG_ELEVSAFE_TIMED_*` pulse and travel values apply to the separate timed bench profile. The unmodified default profile keeps servo output disabled. The Exhibit profile uses a 6144-byte main-task stack. With UART diagnostics enabled, the out-of-session IDENTITY record after a successful INHIBITED reply reports the main task’s lifetime minimum free stack in its active field, in bytes.
 
 Disconnect external servo power and its GPIO25 signal before attaching USB for Flash. Replace COM5 with the port for the board:
 
