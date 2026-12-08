@@ -8,7 +8,8 @@ param(
     [Parameter(ParameterSetName = 'Explicit')][ValidateRange(1,65535)][int]$WsPort = 8080,
     [Parameter(ParameterSetName = 'Explicit')][switch]$RemoteControl,
     [Parameter(ParameterSetName = 'Auto')][switch]$Virtual,
-    [Parameter(ParameterSetName = 'Auto')][switch]$MeasuredDoorFollow
+    [Parameter(ParameterSetName = 'Auto')][switch]$MeasuredDoorFollow,
+    [Parameter(ParameterSetName = 'Auto')][switch]$Preplay
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,6 +20,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Auto') {
         throw 'Node.js 20 or newer is required.'
     }
     $runnerArgs = @()
+    if ($Preplay) { $runnerArgs += '--preplay' }
     if ($Virtual) { $runnerArgs += '--virtual' }
     if ($MeasuredDoorFollow) { $runnerArgs += '--measured-door-follow' }
     & $node.Source (Join-Path $PSScriptRoot 'scenario-runner.js') @runnerArgs

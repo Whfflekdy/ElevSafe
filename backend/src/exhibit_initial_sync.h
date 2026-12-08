@@ -65,6 +65,8 @@ namespace elevsafe::model
             return target;
         }
 
+        void alignedBeforePlayback() { phase_ = Phase::Complete; }
+
         void submitted(Request target, HardwareBridge::Ticket ticket)
         {
             last_ = target;

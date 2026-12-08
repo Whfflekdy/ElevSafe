@@ -13,13 +13,14 @@ struct Injection
 class VirtualTransport final : public Transport
 {
   public:
-    explicit VirtualTransport(Settings settings = {}, bool declareDemoClosed = false);
+    explicit VirtualTransport(Settings settings = {}, bool declareDemoClosed = false, Drive endpoint = Drive::Close);
     bool declareInitialPosition(Drive endpoint) { return core_->declareInitialPosition(endpoint); }
     void open(Millis) override;
     void write(std::string_view, Millis) override;
     std::size_t read(std::span<char>, Millis) override;
     void close() noexcept override;
-    void redeclareVirtualClosed() override { declareDemoClosed_ = true; }
+    void redeclareVirtualClosed() override { declareDemoClosed_ = true; declaration_ = Drive::Close; }
+    void redeclareVirtualOpen() override { declareDemoClosed_ = true; declaration_ = Drive::Open; }
     int positionPermille() const override
     {
         return settings_.estimatedTravel ? -1 : position_;
@@ -51,6 +52,7 @@ class VirtualTransport final : public Transport
     Decoder decoder_;
     Settings settings_;
     bool declareDemoClosed_;
+    Drive declaration_;
     Id boot_{1};
     int position_{};
     Millis now_{};

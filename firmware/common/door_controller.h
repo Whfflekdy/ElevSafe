@@ -21,7 +21,7 @@ struct Settings
     bool exhibitDemo{};
     Millis estimatedCloseTravel{}; // Nonzero for the exhibit profile.
     Millis syncOpenTravel{}, syncCloseTravel{}; // Zero keeps the normal speed.
-    bool measuredFollow{};
+    bool measuredFollow{}, stageStart{};
 };
 struct Output
 {
@@ -42,6 +42,7 @@ class Controller
     void recover(); // Local service action. Requires one stable end point.
     bool declareInitialPosition(Drive endpoint); // Local-only declaration in the timed policy.
     void timedDriveApplied(Millis now, Drive direction, bool targetPulseApplied);
+    bool localDeclarationAllowed(Millis now) const { return savedEndpoint_ == State::Unknown || now - savedAt_ > 15000; }
     bool integratedDemoEnabled() const { return demoEnabled_; }
     bool holding() const { return state_ == State::Held && armed_; }
     bool retainOpenPulse() const
@@ -74,6 +75,11 @@ class Controller
     void reportDemo(Type, const Message& request);
     bool demoCapable() const;
     bool measuredFollowCapable() const;
+    bool stageCapable() const { return settings_.stageStart && measuredFollowCapable(); }
+    State savedEndpoint_{State::Unknown};
+    Id savedSession_{}, savedInhibit_{}, startEpoch_{};
+    Millis savedAt_{}, chordAt_{};
+    bool stageMode_{}, awaitStart_{}, chordReleased_{}, suppressAfterStart_{};
     bool timed() const { return settings_.estimatedTravel != 0; }
     Id boot_, session_{}, highest_{}, lastInhibit_{}, buttonSequence_{};
     bool syncEnabled_{}, measuredFollowEnabled_{};

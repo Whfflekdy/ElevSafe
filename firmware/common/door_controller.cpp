@@ -53,6 +53,10 @@ void Controller::finish(Type type, Reason reason)
 void Controller::inhibit(State state, Reason why)
 {
     bool changed = state_ != state || reason_ != why;
+    savedEndpoint_ = State::Unknown;
+    startEpoch_ = 0;
+    stageMode_ = awaitStart_ = chordReleased_ = suppressAfterStart_ = false;
+    chordAt_ = 0;
     drive_ = Drive::Off;
     outputStarted_.reset();
     state_ = state;
@@ -107,7 +111,30 @@ void Controller::sample(Millis now, Pins pins)
         if (!pins.openButton && !pins.closeButton && !pins.suppressButtons)
             buttonsReleased_ = true;
         if (buttonEdge && !demoCapable()) send(status(Type::Event));
-        if (settings_.exhibitDemo)
+        if (stageMode_ && (awaitStart_ || suppressAfterStart_))
+        {
+            if (!pins.openButton && !pins.closeButton)
+            {
+                chordReleased_ = true;
+                suppressAfterStart_ = false;
+            }
+            if (awaitStart_ && startEpoch_ && chordReleased_ && pins.openButton && pins.closeButton &&
+                !pins.stop && armed_ && demoEnabled_ && !hostInhibited_ && !active_ && drive_ == Drive::Off)
+            {
+                if (!chordAt_) chordAt_ = now;
+                if (now - chordAt_ >= 1000)
+                {
+                    Message start{Type::StageStart, boot_, session_, startEpoch_};
+                    start.state = state_;
+                    send(start);
+                    awaitStart_ = false;
+                    suppressAfterStart_ = true;
+                    buttonsReleased_ = false;
+                }
+            }
+            else chordAt_ = 0;
+        }
+        else if (settings_.exhibitDemo)
         {
             if (buttonsReleased_ && demoEnabled_ && armed_ && !pins.stop && !pins.suppressButtons)
             {
@@ -195,6 +222,7 @@ bool Controller::declareInitialPosition(Drive endpoint)
     if (!timed() || armed_ || !session_ || !qualified_ || stable_.stop || raw_.stop || active_ ||
         drive_ != Drive::Off || (endpoint != Drive::Open && endpoint != Drive::Close))
         return false;
+    savedEndpoint_ = State::Unknown;
     state_ = endpoint == Drive::Open ? State::Open : State::Closed;
     armed_ = true;
     reason_ = Reason::None;
@@ -260,6 +288,7 @@ bool Controller::measuredFollowCapable() const
 
 Id Controller::reportedFirmwareVersion() const
 {
+    if (stageCapable()) return stageFirmwareVersion;
     if (measuredFollowCapable()) return measuredFollowFirmwareVersion;
     return settings_.estimatedCloseTravel ? exhibitFirmwareVersion : firmwareVersion;
 }
@@ -271,6 +300,7 @@ Message Controller::identity(Type type, Id id) const
     m.device = device_;
     m.firmware = reportedFirmwareVersion();
     m.flags = CanInhibit;
+    if (stageCapable()) m.flags |= CanStageStart;
     if (measuredFollowCapable()) m.flags |= CanMeasuredFollow;
     if (pwmBuild_) m.flags |= PwmBuild;
     if (timed()) m.flags |= TimedEstimate;
@@ -322,6 +352,8 @@ void Controller::receive(Millis now, const Message &req)
             if (!demoEnabled_)
             {
                 buttonsReleased_ = false;
+                stageMode_ = stageCapable() && (req.flags & ArmStageStart);
+                awaitStart_ = stageMode_;
                 syncEnabled_ = settings_.exhibitDemo && (req.flags & ArmInitialSync);
                 measuredFollowEnabled_ = measuredFollowCapable() && (req.flags & ArmMeasuredFollow);
             }
@@ -331,12 +363,37 @@ void Controller::receive(Millis now, const Message &req)
         }
         return;
     }
-    if (req.type == Type::Inhibit)
+    if (req.type == Type::StageResume)
+    {
+        // Only a planned, quiescent cut owns this one-use checkpoint.
+        if (stageCapable() && !armed_ && savedEndpoint_ == req.state &&
+            savedSession_ == req.active && savedInhibit_ == req.id && now - savedAt_ <= 15000 &&
+            declareInitialPosition(req.state == State::Open ? Drive::Open : Drive::Close))
+            savedEndpoint_ = State::Unknown;
+        return;
+    }
+    if (req.type == Type::StageArm)
+    {
+        if (stageMode_ && awaitStart_ && !startEpoch_ && req.id && state_ == req.state &&
+            armed_ && demoEnabled_ && !hostInhibited_ && !active_ && drive_ == Drive::Off && !raw_.stop)
+        {
+            startEpoch_ = req.id;
+            chordAt_ = 0;
+            chordReleased_ = false;
+        }
+        return;
+    }
+    const bool transfer = req.type == Type::StageHandoff && stageCapable() && hostInhibited_ &&
+        req.active == lastInhibit_ && savedInhibit_ == lastInhibit_ && savedSession_ == session_ &&
+        savedEndpoint_ != State::Unknown && now - savedAt_ <= 15000 && req.id > lastInhibit_;
+    if (req.type == Type::Inhibit || (req.type == Type::StageHandoff && stageCapable()))
     {
         if (!req.id || req.id < lastInhibit_ || (req.id == lastInhibit_ && !hostInhibited_))
             return;
         lastInhibit_ = req.id;
         if (highest_ < req.id) highest_ = req.id;
+        const State checkpoint = stageMode_ && demoEnabled_ && armed_ && !hostInhibited_ && !raw_.stop &&
+            !active_ && drive_ == Drive::Off ? state_ : State::Unknown;
         if (!hostInhibited_)
         {
             hostInhibited_ = true;
@@ -345,14 +402,34 @@ void Controller::receive(Millis now, const Message &req)
             else
                 inhibit(State::Fault, Reason::Blocked);
         }
-        send(identity(Type::Inhibited, req.id));
+        if (checkpoint == State::Closed || checkpoint == State::Open || checkpoint == State::Held)
+        {
+            savedEndpoint_ = checkpoint == State::Held ? State::Open : checkpoint;
+            savedSession_ = session_;
+            savedInhibit_ = req.id;
+            savedAt_ = now;
+        }
+        if (!transfer && req.id != savedInhibit_) savedEndpoint_ = State::Unknown;
+        auto reply = identity(Type::Inhibited, req.id);
+        if (transfer) reply.state = savedEndpoint_;
+        send(reply);
+        if (transfer)
+        {
+            const auto endpoint = savedEndpoint_;
+            const auto owner = session_;
+            disconnect();
+            savedEndpoint_ = endpoint;
+            savedSession_ = owner;
+            savedInhibit_ = req.id;
+            // Keep the original INHIBIT timestamp; a handoff never extends the deadline.
+        }
         return;
     }
     if (req.type != Type::Command)
         return;
     const bool sync = initialSyncSource(req.source);
     const bool measured = req.source == Source::MeasuredFollow;
-    if ((measured && (!demoEnabled_ || !measuredFollowEnabled_ || !qualified_ ||
+    if ((stageMode_ && awaitStart_ && (!sync || startEpoch_)) || (measured && (!demoEnabled_ || !measuredFollowEnabled_ || !qualified_ ||
             (req.command != Command::Open && req.command != Command::Close))) || (sync && (!syncEnabled_ || (req.command != Command::Open && req.command != Command::Close))) ||
         (demoCapable() && !demoEnabled_) || (timed() && !demoEnabled_ && req.source != Source::Local) ||
         (demoEnabled_ && device_ == Device::Esp32Wroom32E && req.source == Source::Auto &&

@@ -757,6 +757,140 @@ private:
     VirtualTransport device_;
 };
 
+// Real wire codec, HardwareBridge worker and ESP32 controller; only GPIO, PWM and UART are simulated.
+struct StageBoard
+{
+    Id boot{77};
+    std::atomic_bool declareClosed{}, chord{}, armedForStart{};
+    std::atomic_uint starts{}, moves{}, cuts{};
+    HardwareBridge::StageCheckpoint transfer{};
+    std::string bytes;
+    Controller core{boot, {.integratedDemo=true, .estimatedTravel=150, .exhibitDemo=true,
+        .estimatedCloseTravel=150, .syncOpenTravel=150, .syncCloseTravel=150, .measuredFollow=true, .stageStart=true},
+        [](void* ptr, const Message& m) {
+            auto& board = *static_cast<StageBoard*>(ptr);
+            board.bytes += encode(m).view();
+            if (m.type == Type::StageStart) ++board.starts;
+            if (m.type == Type::Inhibited) ++board.cuts;
+        }, this, false, Device::Esp32Wroom32E, true};
+};
+
+class StageWire final : public Transport
+{
+public:
+    explicit StageWire(StageBoard& board) : board_(board) {}
+    void open(Millis) override { board_.bytes = std::string(encode({Type::Hello, board_.boot, 0}).view()); }
+    void close() noexcept override {}
+    void write(std::string_view data, Millis now) override
+    {
+        decoder_.feed(data, [&](auto m) {
+            if (!m) throw std::runtime_error("Invalid host wire record");
+            board_.core.receive(now, *m);
+            if (m->type == Type::Command) ++board_.moves;
+            if (m->type == Type::StageArm) board_.armedForStart = true;
+            if (m->type == Type::StageHandoff)
+                board_.transfer = {m->boot, m->session, m->id, State::Closed};
+        });
+    }
+    std::size_t read(std::span<char> data, Millis now) override
+    {
+        const bool pressed = board_.chord.load();
+        board_.core.sample(now, {.openButton=pressed, .closeButton=pressed});
+        if (board_.declareClosed.load() && board_.core.declareInitialPosition(Drive::Close))
+            board_.declareClosed = false;
+        board_.core.timedDriveApplied(now, board_.core.output().drive, true);
+        const auto n = std::min(data.size(), board_.bytes.size());
+        std::copy_n(board_.bytes.begin(), n, data.begin());
+        board_.bytes.erase(0, n);
+        return n;
+    }
+private:
+    StageBoard& board_;
+    Decoder decoder_;
+};
+
+void stageCheckpointFences()
+{
+    for (const bool stop : {false, true})
+    {
+        StageBoard board;
+        auto& device = board.core;
+        device.sample(1, {});
+        device.sample(50, {});
+        device.receive(50, {Type::Hello, board.boot, 9});
+        check(device.declareInitialPosition(Drive::Close), "local reference");
+        Message enable{Type::EnableDemo, board.boot, 9};
+        enable.flags = ArmInitialSync | ArmMeasuredFollow | ArmStageStart;
+        device.receive(51, enable);
+        device.receive(55, {Type::Inhibit, board.boot, 9, 1});
+        Message resume{Type::StageResume, board.boot, 9, 1};
+        resume.state = State::Closed;
+        resume.active = 8; // A different host session cannot use this checkpoint.
+        device.receive(56, resume);
+        check((device.status().flags & InhibitLatched) && !device.localDeclarationAllowed(56), "wrong owner");
+        if (stop) device.sample(57, {.stop=true});
+        resume.active = 9;
+        device.receive(stop ? 58 : 15056, resume);
+        check(!(device.status().flags & (Recovered | MotionReady | OutputAllowed)), "expired or stopped checkpoint");
+        check(device.output().drive == Drive::Off && !board.starts, "invalid resume leaves PWM and replay off");
+    }
+}
+
+void serialPreplay()
+{
+    using namespace std::chrono_literals;
+    using Mode = HardwareBridge::FeedbackMode;
+    using Door = elevsafe::DoorSimulation;
+    StageBoard board;
+    {
+        HardwareBridge bridge(std::make_unique<StageWire>(board), Mode::ExhibitSerial, true, false, true, true);
+        FeedbackDoor door(bridge);
+        check(!bridge.waitReady(200ms) && board.moves == 0, "first boot needs real local declaration");
+        board.declareClosed = true;
+        check(bridge.waitReady(2s), "204 stage enabled after local CLOSED");
+        board.chord = true; // This press spans alignment and must be released first.
+        door.poll(Door::Clock::now());
+        check(door.applyInitialSync(Door::Command::Open, true), "stage open accepted");
+        const auto ticket = *door.ticket();
+        check(eventually([&] { door.poll(Door::Clock::now()); return door.estimated(ticket); }), "open estimate");
+        const std::uint64_t epoch = 0x100000001ULL;
+        check(!bridge.stageStartPressed(epoch, State::Open), "alignment alone cannot start");
+        check(eventually([&] { return board.armedForStart.load(); }), "board armed for selection");
+        std::this_thread::sleep_for(1100ms);
+        check(!bridge.stageStartPressed(epoch, State::Open) && !board.starts, "held early chord rejected");
+        board.chord = false;
+        std::this_thread::sleep_for(100ms);
+        board.chord = true;
+        check(eventually([&] { return bridge.stageStartPressed(epoch, State::Open); }), "fresh chord reached host");
+        check(board.starts == 1 && !bridge.stageStartPressed(epoch+1, State::Open), "single epoch-bound start");
+        board.chord = false;
+        check(door.endRadar(true, true), "settled OPEN eligible for planned cut");
+        check(eventually([&] { return bridge.drainFeedback().inhibit == HardwareBridge::InhibitState::Confirmed; }), "first cut acknowledged");
+        check(eventually([&] { bridge.resumeStage({}); return bridge.ready(); }), "resume OPEN without local declaration");
+        check(bridge.takeReplayDeclaration(), "open checkpoint recovered");
+        door.poll(Door::Clock::now());
+        check(door.applyInitialSync(Door::Command::Close, true), "stage close accepted");
+        const auto closing = *door.ticket();
+        check(eventually([&] { door.poll(Door::Clock::now()); return door.estimated(closing); }), "close estimate");
+        check(!bridge.stageStartPressed(epoch+1, State::Closed), "previous chord not replayed");
+        check(door.endRadar(true, true), "closed transfer eligible");
+        check(eventually([&] { return bridge.drainFeedback().inhibit == HardwareBridge::InhibitState::Confirmed; }), "second cut");
+        bridge.requestStageHandoff();
+        check(eventually([&] { return bridge.drainFeedback().inhibit == HardwareBridge::InhibitState::Confirmed; }), "profile handoff fresh INHIBIT");
+    }
+    {
+        HardwareBridge next(std::make_unique<StageWire>(board), Mode::ExhibitSerial, true, false, true, true);
+        auto wrong = board.transfer;
+        ++wrong.boot;
+        check(!next.waitReady(200ms), "replacement cannot fabricate CLOSED");
+        next.resumeStage(wrong);
+        check(!next.waitReady(150ms), "wrong boot cannot recover");
+        check(eventually([&] { next.resumeStage(board.transfer); return next.ready(); }), "replacement recovers one-use checkpoint");
+        check(!next.stageStartPressed(1, State::Closed), "replacement waits for own start");
+    }
+    check(board.cuts >= 4 && board.moves == 2 && board.starts == 1, "gates preserve command count");
+}
+
 void integratedBridge()
 {
     using Door = elevsafe::DoorSimulation;
@@ -1963,6 +2097,8 @@ int main()
         measuredFollowSerial();
         measuredFollowSerialBridge();
         exhibitDwell();
+        stageCheckpointFences();
+        serialPreplay();
         integratedBridge();
         timedBenchDiagnostic();
         esp32TimedInputs();

@@ -179,10 +179,10 @@ namespace elevsafe::model
             return submit(command, Mode::Auto,
                 bridge_.serialMeasuredFollow() ? Source::MeasuredFollow : Source::Auto, std::move(authorization));
         }
-        bool endRadar(bool prepareReplay = false)
+        bool endRadar(bool prepareReplay = false, bool allowVirtualOpen = false)
         {
             bridge_.discardQueued();
-            const bool awaitingDeclaration = prepareReplay && bridge_.prepareReplayDeclaration();
+            const bool awaitingDeclaration = prepareReplay && bridge_.prepareReplayDeclaration(allowVirtualOpen);
             if (!awaitingDeclaration && bridge_.timedFeedback()) bridge_.requestInhibit();
             completed_ = false;
             applied_.reset();

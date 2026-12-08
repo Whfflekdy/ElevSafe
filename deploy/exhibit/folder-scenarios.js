@@ -140,6 +140,7 @@ async function prepareFolderScenarios(root, runtime) {
       return {
         id,
         cfg: relativePath(root, config.target),
+        pcrHash: recording.hash,
         profile: config.hash + ':' + map.hash,
       };
     },

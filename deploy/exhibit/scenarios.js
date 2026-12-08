@@ -76,6 +76,7 @@ async function scenarios(root) {
     return {
       id: entry.id,
       cfg: entry.cfg,
+      pcrHash: entry.pcrSha256.toLowerCase(),
       profile: entry.cfgSha256.toLowerCase() + ':' + entry.backgroundSha256.toLowerCase(),
     };
   };

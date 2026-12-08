@@ -29,10 +29,10 @@ struct Pending
 HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, bool feedback)
     : HardwareBridge(std::move(transport), feedback ? FeedbackMode::Virtual : FeedbackMode::Legacy)
 {}
-HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, FeedbackMode mode, bool initialSync, bool virtualReplay, bool measuredFollow)
+HardwareBridge::HardwareBridge(std::unique_ptr<Transport> transport, FeedbackMode mode, bool initialSync, bool virtualReplay, bool measuredFollow, bool serialStage)
     : transport_(std::move(transport)), mode_(mode), feedbackEnabled_(mode != FeedbackMode::Legacy),
       virtualReplay_(virtualReplay && mode == FeedbackMode::ExhibitVirtual),
-    measuredFollow_(measuredFollow && (virtualReplay_ || mode == FeedbackMode::ExhibitSerial)), initialSync_(initialSync && exhibitFeedback()), thread_(&HardwareBridge::run, this)
+    measuredFollow_(measuredFollow && (virtualReplay_ || mode == FeedbackMode::ExhibitSerial)), serialStage_(serialStage && mode == FeedbackMode::ExhibitSerial && measuredFollow), initialSync_(initialSync && exhibitFeedback()), thread_(&HardwareBridge::run, this)
 {
 }
 HardwareBridge::~HardwareBridge()
@@ -131,11 +131,13 @@ void HardwareBridge::disarmInitialSync()
     std::lock_guard lock(mutex_);
     initialSync_ = false;
 }
-bool HardwareBridge::prepareReplayDeclaration()
+bool HardwareBridge::prepareReplayDeclaration(bool allowVirtualOpen)
 {
     std::lock_guard lock(mutex_);
+    replayOpen_ = allowVirtualOpen && (virtualReplay_ || serialStage_) && feedback_.status &&
+        (feedback_.status->state == State::Open || feedback_.status->state == State::Held);
     if (!exhibitFeedback() || !ready_ || !feedback_.status ||
-        feedback_.status->state != State::Closed || feedback_.status->active)
+        (!replayOpen_ && feedback_.status->state != State::Closed) || feedback_.status->active)
         return false;
     initialSync_ = false;
     requestInhibitLocked();
@@ -149,10 +151,66 @@ bool HardwareBridge::takeReplayDeclaration()
     std::lock_guard lock(mutex_);
     if (replayDeclaration_ == ReplayDeclaration::None) return false;
     const bool confirmed = replayDeclaration_ == ReplayDeclaration::Confirmed && ready_ &&
-        feedback_.status && feedback_.status->state == State::Closed && !feedback_.status->active;
+        feedback_.status && (feedback_.status->state == (replayOpen_ ? State::Open : State::Closed) ||
+        (serialStage_ && feedback_.status->state == State::Closed)) && !feedback_.status->active;
     replayDeclaration_ = ReplayDeclaration::None;
     if (!confirmed) initialSync_ = false;
     return confirmed;
+}
+
+void HardwareBridge::resumeStage(const std::optional<StageCheckpoint>& transferred)
+{
+    std::lock_guard lock(mutex_);
+    if (!serialStage_ || stopping_ || resumeIssued_ || !feedback_.identity || ready_ ||
+        !compatibleFirmware(*feedback_.identity)) return;
+    const auto& identity = *feedback_.identity;
+    const auto& proof = checkpoint_ ? checkpoint_ : transferred;
+    if (!proof || proof->boot != identity.boot || (identity.flags & Recovered) ||
+        (feedback_.inhibit != InhibitState::Confirmed && feedback_.inhibit != InhibitState::Idle)) return;
+    Message resume{Type::StageResume, identity.boot, identity.session, proof->inhibit};
+    resume.active = proof->session;
+    resume.state = proof->endpoint;
+    stageControl_ = resume;
+    resumeIssued_ = true;
+}
+
+bool HardwareBridge::stageStartPressed(std::uint64_t epoch, State endpoint)
+{
+    std::lock_guard lock(mutex_);
+    if (!serialStage_ || !ready_ || !epoch || !feedback_.identity || !feedback_.status ||
+        feedback_.status->active || feedback_.status->state != endpoint ||
+        feedback_.inhibit != InhibitState::Idle) return false;
+    if (!armEpoch_)
+    {
+        if (++nextArm_ == 0) throw std::runtime_error("Stage request sequence exhausted");
+        armId_ = nextArm_;
+        armEpoch_ = epoch;
+        armEndpoint_ = endpoint;
+        stageControl_ = Message{Type::StageArm, feedback_.identity->boot, feedback_.identity->session, armId_};
+        stageControl_->state = endpoint;
+    }
+    return armEpoch_ == epoch && armEndpoint_ == endpoint && pressed_;
+}
+
+void HardwareBridge::waitForLocalStageRecovery()
+{
+    std::lock_guard lock(mutex_);
+    if (serialStage_ && (feedback_.inhibit == InhibitState::Pending || feedback_.inhibit == InhibitState::Confirmed))
+    {
+        replayDeclaration_ = ReplayDeclaration::LocalOnly;
+        replayOpen_ = false;
+        checkpoint_.reset();
+    }
+}
+
+void HardwareBridge::requestStageHandoff()
+{
+    std::lock_guard lock(mutex_);
+    const Id prior = serialStage_ && feedback_.inhibit == InhibitState::Confirmed && checkpoint_ ?
+        checkpoint_->inhibit : 0;
+    if (feedback_.inhibit == InhibitState::Confirmed) feedback_.inhibit = InhibitState::Idle;
+    requestInhibitLocked();
+    handoffFrom_ = prior;
 }
 
 void HardwareBridge::requestInhibit(bool renewConfirmation)
@@ -166,6 +224,11 @@ void HardwareBridge::requestInhibit(bool renewConfirmation)
 void HardwareBridge::requestInhibitLocked()
 {
     if (!feedbackEnabled_ || feedback_.inhibit != InhibitState::Idle) return;
+    checkpoint_.reset();
+    handoffFrom_ = armId_ = 0;
+    armEpoch_ = 0;
+    pressed_ = resumeIssued_ = false;
+    stageControl_.reset();
     if (replayDeclaration_ != ReplayDeclaration::None)
     {
         initialSync_ = false;
@@ -228,8 +291,10 @@ void HardwareBridge::invalidate()
 }
 bool HardwareBridge::compatibleFirmware(const Message& identity) const
 {
+    const bool stageFirmware = identity.firmware == stageFirmwareVersion && (identity.flags & CanStageStart);
+    if (serialStage_ && !stageFirmware) return false;
     const bool followFirmware = mode_ == FeedbackMode::ExhibitSerial &&
-        identity.device == Device::Esp32Wroom32E && identity.firmware == measuredFollowFirmwareVersion &&
+        identity.device == Device::Esp32Wroom32E && (stageFirmware || identity.firmware == measuredFollowFirmwareVersion) &&
         (identity.flags & CanMeasuredFollow);
     if (serialMeasuredFollow()) return followFirmware;
     return followFirmware || identity.firmware == (exhibitFeedback() ? exhibitFirmwareVersion : firmwareVersion);
@@ -305,6 +370,9 @@ void HardwareBridge::run() noexcept
                         std::lock_guard lock(mutex_);
                         if (stopping_ || reset_)
                             throw std::runtime_error("device session cancelled");
+                        if (m.type == Type::StageArm && (!ready_ || m.id != armId_ || feedback_.inhibit != InhibitState::Idle)) return false;
+                        if (m.type == Type::StageResume && (!resumeIssued_ || ready_ ||
+                            (feedback_.inhibit != InhibitState::Idle && feedback_.inhibit != InhibitState::Confirmed))) return false;
                         if (m.type == Type::Command &&
                             (feedback_.inhibit != InhibitState::Idle || (timedFeedback() && !ready_) || !authorization.valid()))
                             return false;
@@ -344,6 +412,10 @@ void HardwareBridge::run() noexcept
                         {
                             if (boot && boot != m.boot)
                                 throw std::runtime_error("MCU reboot");
+                            {
+                                std::lock_guard lock(mutex_);
+                                if (handoffFrom_) return; // The next Backend owns the new handshake.
+                            }
                             boot = m.boot;
                             send({Type::Hello, boot, session});
                             send({Type::Identify, boot, session});
@@ -367,11 +439,12 @@ void HardwareBridge::run() noexcept
                                     (m.flags & (recovery | InhibitLatched | MotionReady | OutputAllowed)) == recovery)
                                 {
                                     feedback_.inhibit = InhibitState::Idle;
-                                    if (replayDeclaration_ == ReplayDeclaration::Waiting)
+                                    if (replayDeclaration_ == ReplayDeclaration::Waiting || replayDeclaration_ == ReplayDeclaration::LocalOnly)
                                     {
                                         replayDeclaration_ = ReplayDeclaration::Confirmed;
                                         initialSync_ = true;
-                                        std::osyncstream(std::cerr) << "[initial-sync] CLOSED declared for next replay\n";
+                                        std::osyncstream(std::cerr) << (serialStage_ && resumeIssued_ ?
+                                            "[initial-sync] endpoint recovered for next replay\n" : "[initial-sync] CLOSED declared for next replay\n");
                                     }
                                     inhibitId = 0;
                                     inhibitRetried = false;
@@ -386,13 +459,27 @@ void HardwareBridge::run() noexcept
                             {
                                 feedback_.identity = m;
                                 feedback_.inhibit = InhibitState::Confirmed;
+                                if (serialStage_ && replayDeclaration_ == ReplayDeclaration::Waiting)
+                                    checkpoint_ = StageCheckpoint{m.boot, m.session, m.id, replayOpen_ ? State::Open : State::Closed};
+                                if (handoffFrom_ && m.state == (replayOpen_ ? State::Open : State::Closed))
+                                    std::osyncstream(std::cerr) << "[preplay] handoff " << m.boot << ' ' << m.session << ' ' << m.id << '\n';
                                 if (!stopping_ && virtualReplay_ && replayDeclaration_ == ReplayDeclaration::Waiting)
-                                    transport_->redeclareVirtualClosed();
+                                {
+                                    if (replayOpen_) transport_->redeclareVirtualOpen();
+                                    else transport_->redeclareVirtualClosed();
+                                }
                                 std::osyncstream(std::cerr) << "[model] INHIBIT confirmed id=" << m.id << '\n';
                                 inhibitId = 0;
                                 inhibitRetried = false;
                                 cv_.notify_all();
                             }
+                            return;
+                        }
+                        if (m.type == Type::StageStart)
+                        {
+                            std::lock_guard lock(mutex_);
+                            if (serialStage_ && ready_ && armId_ && m.id == armId_ && m.state == armEndpoint_ &&
+                                feedback_.inhibit == InhibitState::Idle) pressed_ = true;
                             return;
                         }
                         if (!timedFeedback() && (m.flags & TimedEstimate))
@@ -552,6 +639,7 @@ void HardwareBridge::run() noexcept
                             Message enable{Type::EnableDemo, boot, session};
                             if (armSync) enable.flags = ArmInitialSync;
                             if (serialMeasuredFollow()) enable.flags |= ArmMeasuredFollow;
+                            if (serialStage_) enable.flags |= ArmStageStart;
                             send(enable);
                         }
                         lastPing = now;
@@ -569,10 +657,18 @@ void HardwareBridge::run() noexcept
                         urgent = std::exchange(safetyHold_, {});
                     }
                     InhibitState protection;
+                    std::optional<Message> stageControl;
+                    Id handoff;
                     {
                         std::lock_guard lock(mutex_);
                         protection = feedback_.inhibit;
+                        stageControl = std::exchange(stageControl_, {});
+                        handoff = handoffFrom_;
                     }
+                    if (stageControl && stageControl->boot == boot && stageControl->session == session &&
+                        (protection == InhibitState::Idle ||
+                         (stageControl->type == Type::StageResume && protection == InhibitState::Confirmed)))
+                        send(*stageControl);
                     if (protection != InhibitState::Idle)
                     {
                         pending.clear();
@@ -583,14 +679,18 @@ void HardwareBridge::run() noexcept
                                 if (++sequence == 0) throw std::runtime_error("INHIBIT request sequence exhausted");
                                 inhibitId = sequence;
                                 inhibitSent = now;
-                                send({Type::Inhibit, boot, session, inhibitId});
+                                Message cut{handoff ? Type::StageHandoff : Type::Inhibit, boot, session, inhibitId};
+                                cut.active = handoff;
+                                send(cut);
                             }
                             else if (now - inhibitSent >= 600)
                                 throw std::runtime_error("INHIBIT response timeout");
                             else if (!inhibitRetried && now - inhibitSent >= 250)
                             {
                                 inhibitRetried = true;
-                                send({Type::Inhibit, boot, session, inhibitId});
+                                Message cut{handoff ? Type::StageHandoff : Type::Inhibit, boot, session, inhibitId};
+                                cut.active = handoff;
+                                send(cut);
                             }
                         }
                         if (protection == InhibitState::Unconfirmed)
@@ -695,6 +795,10 @@ void HardwareBridge::run() noexcept
                     initialSync_ = false;
                     replayDeclaration_ = ReplayDeclaration::None;
                 }
+                stageControl_.reset();
+                checkpoint_.reset();
+                armEpoch_ = armId_ = handoffFrom_ = 0;
+                pressed_ = resumeIssued_ = false;
                 feedback_.identity.reset();
                 feedback_.connected = false;
                 feedback_.status.reset();

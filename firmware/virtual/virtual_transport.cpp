@@ -5,8 +5,8 @@
 
 namespace elevsafe::model
 {
-VirtualTransport::VirtualTransport(Settings settings, bool declareDemoClosed)
-    : settings_(settings), declareDemoClosed_(declareDemoClosed)
+VirtualTransport::VirtualTransport(Settings settings, bool declareDemoClosed, Drive endpoint)
+    : settings_(settings), declareDemoClosed_(declareDemoClosed), declaration_(endpoint)
 {
     core_.emplace(boot_, settings_, emit, this);
 }
@@ -58,7 +58,7 @@ void VirtualTransport::advance(Millis now)
     {
         core_->sample(now, {.stop = injection.stop, .openButton = openButton_, .closeButton = closeButton_,
                            .suppressButtons = recoveryButton_});
-        if (declareDemoClosed_ && core_->declareInitialPosition(Drive::Close)) declareDemoClosed_ = false;
+        if (declareDemoClosed_ && core_->declareInitialPosition(declaration_)) declareDemoClosed_ = false;
         if (!injection.stall) core_->timedDriveApplied(now, core_->output().drive, true);
         return;
     }

@@ -24,6 +24,14 @@ function monitor(exe, args, options) {
       state.lines++;
       const session = /^\[radar\] session=(\d+) begin /.exec(line);
       if (session) state.radarSession = Number(session[1]);
+      const aligned = /^\[preplay\] aligned (\d+) (\d+) (OPEN|CLOSED)$/.exec(line);
+      if (aligned) state.aligned = aligned.slice(1).join(' ');
+      const pressed = /^\[preplay\] pressed (\d+) (\d+) (OPEN|CLOSED)$/.exec(line);
+      if (pressed) state.pressed = pressed.slice(1).join(' ');
+      const handoff = /^\[preplay\] handoff (\d+) (\d+) (\d+)$/.exec(line);
+      if (handoff && state.shutdown) state.handoff = handoff.slice(1).join(' ');
+      const release = /^\[preplay\] released (\d+) (OPEN|CLOSED|UNKNOWN)$/.exec(line);
+      if (release) state.lastRelease = { session: Number(release[1]), endpoint: release[2] };
       if (line === '[exhibit-launcher] motion_ready=1') state.ready = true;
       if (line === '[exhibit-launcher] motion_ready=0') state.ready = false;
       if (line.startsWith('[model] STATUS ')) {
@@ -90,9 +98,10 @@ async function selectCom(configured) {
   return devices[0];
 }
 
-async function stopBackend(state, timeout = 8000) {
+async function stopBackend(state, timeout = 8000, handoff = false) {
   if (state.done) throw Error('Backend exited before an orderly shutdown could be verified.');
   const before = state.lines;
+  if (handoff) await fs.writeFile(state.stopFile + '.handoff', '', { flag: 'wx' });
   await fs.writeFile(state.stopFile, '', { flag: 'wx' });
   const deadline = Date.now() + timeout;
   while (!(state.done && state.child.stderr.readableEnded) && Date.now() < deadline) await delay(100);
@@ -100,12 +109,15 @@ async function stopBackend(state, timeout = 8000) {
     throw Error('Backend shutdown or its new INHIBIT response was not confirmed. Disconnect servo power before recovery.');
   }
   await fs.unlink(state.stopFile);
+  if (handoff) await fs.unlink(state.stopFile + '.handoff');
   await fs.rm(state.stopFile + '.transition', { force: true });
+  await fs.rm(state.stopFile + '.stage', { force: true });
 }
 
 function preparation(backend, scenario, state) {
   if (!scenario || state.phase === 'cutting') return 'wait';
   if (!backend) return 'start';
+  if (backend.done || backend.deviceLost) return 'wait';
   const freshInhibit = backend.inhibit > backend.approvedAt;
   if (backend.profile !== scenario.profile) return !backend.used || freshInhibit ? 'replace' : 'wait';
   if (state.count === 1 && state.phase === 'waiting' && backend.radarConnected &&
@@ -113,6 +125,13 @@ function preparation(backend, scenario, state) {
     return 'approve';
   }
   return 'wait';
+}
+
+function stageApproved(backend, state, epoch, target, virtualConfirmation, virtual) {
+  const selection = [backend.radarSession, epoch, target].join(' ');
+  return backend.ready && !backend.done && !backend.deviceLost && backend.radarConnected &&
+    state.count === 1 && state.phase === 'waiting' && state.epoch === epoch && state.selectionEpoch === epoch &&
+    backend.aligned === selection && (virtual ? virtualConfirmation === epoch : backend.pressed === selection);
 }
 
 function explicitTransition(previous, current) {
@@ -130,9 +149,11 @@ async function requestWithRetry(route, method, send, log = console.warn) {
       return await send(signal);
     } catch (error) {
       const cause = error.cause;
-      if (signal.aborted || attempt >= backoff.length || cause?.code !== 'EFAULT' ||
-          (!safeToRepeat && cause.syscall !== 'connect')) throw error;
-      log('[exhibit] EFAULT on ' + method + ' ' + route + ', retry ' + (attempt + 1));
+      const code = cause?.code;
+      const retryable = (code === 'EFAULT' && (safeToRepeat || cause.syscall === 'connect')) ||
+        (safeToRepeat && (code === 'UND_ERR_SOCKET' || code === 'ECONNRESET'));
+      if (signal.aborted || attempt >= backoff.length || !retryable) throw error;
+      log('[exhibit] ' + code + ' on ' + method + ' ' + route + ', retry ' + (attempt + 1));
       await delay(backoff[attempt], undefined, { signal });
     }
   }
@@ -155,7 +176,10 @@ async function replaceFollowLease(pending, target, deadline, rename = fs.rename,
   }
 }
 
-async function main(root, { virtual = false, virtualReplay = virtual, measuredDoorFollow = false } = {}) {
+async function main(root, { virtual = false, virtualReplay = virtual, measuredDoorFollow = false, preplay = false, buttonInput = process.stdin } = {}) {
+  if (preplay && (!measuredDoorFollow || (virtual && !virtualReplay)))
+    throw Error('Preplay requires managed measured door follow.');
+  const starts = preplay ? JSON.parse(await fs.readFile(path.join(root, 'scene-starts.json'), 'utf8')) : null;
   if (measuredDoorFollow && virtual && !virtualReplay) throw Error('Virtual measured door follow requires managed replay.');
   const hasMap = await fs.lstat(path.join(root, 'scenario-map.json')).then(() => true, error => {
     if (error.code === 'ENOENT') return false;
@@ -201,6 +225,12 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
     env: { ...process.env, ELEVSAFE_EXHIBIT_TOKEN: token, ELEVSAFE_EXHIBIT_RECORDINGS: recordings }
   });
   let stopping = false, backend, epoch, scenario, approved = false, completed = false;
+  let initialPosition = 'CLOSED', handoffProof, prompt, confirmed, target;
+  // Virtual equivalent of a fresh two-button chord, addressed to the displayed selection.
+  const buttons = virtual && preplay ? createInterface({ input: buttonInput, terminal: false }) : null;
+  buttons?.on('line', line => {
+    if (prompt && line.trim() === 'OPEN+CLOSE ' + prompt) confirmed = prompt;
+  });
   async function clearFollowLease() {
     if (backend?.followLease) {
       await fs.rm(backend.followLease, { force: true });
@@ -230,7 +260,7 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
       if (await readSelection().then(() => true, () => false)) break;
       await delay(200);
     }
-    console.log(virtual ? 'Virtual door only. Close the door and release administrator control before choosing a new PCR.'
+    console.log(preplay && !virtual ? 'First session requires local CLOSED. Select a scene and wait for alignment.' : virtual ? 'Virtual door only. Close the door and release administrator control before choosing a new PCR.'
       : 'Close the physical door and release administrator control before choosing a new PCR in Radar Emulator.');
     while (!stopping) {
       if (emulator.done) throw Error('Emulator exited.');
@@ -247,9 +277,17 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
         approved = false;
         completed = false;
         scenario = null;
+        prompt = confirmed = target = undefined;
         if (state.selected) {
           try { scenario = await resolveScenario(state.selected); }
           catch (error) { console.error(error.message); }
+          if (preplay && scenario) {
+            if (state.selectionEpoch !== epoch) throw Error('Preplay requires explicit selection epochs.');
+            const entry = Object.hasOwn(starts, state.selected) && starts[state.selected];
+            if (entry && (virtual || entry.purpose !== 'virtual test fixture') && entry.pcrSha256 === scenario.pcrHash && entry.profile === scenario.profile &&
+                ['OPEN', 'CLOSED'].includes(entry.endpoint)) target = entry.endpoint;
+            else console.warn('No verified starting endpoint for ' + state.selected + '. Playback is paused.');
+          }
           if (backend && scenario?.profile === backend.profile && radarSession && previous &&
               explicitTransition(previous, state)) {
             const file = backend.stopFile + '.transition';
@@ -263,9 +301,54 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
         }
       }
       if (scenario && state.phase !== 'cutting') {
-        const action = preparation(backend, scenario, state);
+        let action = preparation(backend, scenario, state);
+        if (preplay && !target) { await delay(200); continue; }
+        if (preplay && backend && backend.profile === scenario.profile && !approved) {
+          action = 'wait';
+          const session = backend.radarSession;
+          const freshSession = !backend.stage || (backend.stage.epoch !== epoch &&
+            session > backend.stage.session && backend.inhibit > backend.stage.marker && (!virtual || backend.replay > backend.inhibit));
+          if (session && (backend.ready || !virtual) && !backend.done && !backend.deviceLost && backend.radarConnected &&
+              state.phase === 'waiting' && state.count === 1) {
+            if (freshSession) {
+              const file = backend.stopFile + '.stage';
+              await fs.writeFile(file + '.new', [session, epoch, target].join(' '));
+              await replaceFollowLease(file + '.new', file, Date.now() + 1000);
+              backend.stage = { session, epoch, marker: backend.lines };
+            }
+            const selectedStage = [session, epoch, target].join(' ');
+            if (backend.ready && backend.aligned === selectedStage) {
+              if (prompt !== epoch) {
+                prompt = epoch;
+                console.log(virtual ? 'Virtual door aligned ' + target + '. Enter OPEN+CLOSE ' + epoch + ' to start.' :
+                  'Device estimated ' + target + '. Release both buttons, then hold OPEN+CLOSE together for 1 second to start.');
+              }
+              if (!virtual && backend.pressed === selectedStage) confirmed = epoch;
+              if (confirmed === epoch) action = 'approve';
+            }
+          }
+        }
         if (action === 'replace') {
-          await stopBackend(backend);
+          if (preplay && backend.stage) {
+            if (backend.lastRelease?.session !== backend.stage.session ||
+                !['CLOSED','OPEN'].includes(backend.lastRelease.endpoint) || backend.inhibit <= backend.stage.marker) {
+              if (!virtual && backend.inhibit > backend.stage.marker &&
+                  backend.lastRelease?.session === backend.stage.session && backend.lastRelease.endpoint === 'UNKNOWN') {
+                await stopBackend(backend);
+                backend = null;
+                await portReleased(8080);
+                await serialReleased(com);
+                console.warn('Position unavailable. Confirm physical CLOSED locally on the next Backend.');
+                continue;
+              }
+              console.warn('Waiting for a settled endpoint and INHIBIT before switching profiles.');
+              await delay(200); continue;
+            }
+            initialPosition = backend.lastRelease.endpoint;
+          }
+          const transfer = preplay && !virtual && !!backend.stage;
+          await stopBackend(backend, 8000, transfer);
+          handoffProof = transfer && backend.handoff ? backend.handoff + ' ' + initialPosition : undefined;
           backend = null;
           await portReleased(8080);
           if (com) await serialReleased(com);
@@ -284,10 +367,13 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
           if (remoteControl) args.push('--ws-remote-control');
           backend = monitor(backendExe, args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
             env: { ...process.env, ELEVSAFE_EXHIBIT_STOP_FILE: stopFile,
+              ...(preplay && virtual ? { ELEVSAFE_VIRTUAL_PREPLAY: initialPosition } : {}),
+              ...(preplay && !virtual ? { ELEVSAFE_SERIAL_PREPLAY: '1', ELEVSAFE_STAGE_HANDOFF: handoffProof || '' } : {}),
               ...(state.selectionEpoch ? { ELEVSAFE_EXHIBIT_SELECTION_EVENTS: '1' } : {}),
               ...(followLease ? { ELEVSAFE_EXHIBIT_FOLLOW_LEASE: followLease } : {}),
               ...(virtual && virtualReplay ? { ELEVSAFE_EXHIBIT_VIRTUAL_REPLAY: '1' } : {}),
               CONTROL_LOCAL_TOKEN: remoteControl ? settings.controlLocalToken : '' } });
+          handoffProof = undefined;
           backend.profile = scenario.profile;
           backend.followLease = followLease && path.join(root, followLease);
           backend.stopFile = path.join(root, stopFile);
@@ -318,6 +404,11 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
             catch (error) { console.error(error.message); scenario = null; continue; }
           }
           if (stopping) break;
+          // Asset hashing can outlast a selection or device readiness change.
+          const latest = await readSelection();
+          if (stopping || latest.epoch !== epoch || latest.selected !== state.selected ||
+              (preplay ? !stageApproved(backend, latest, epoch, target, confirmed, virtual) :
+                preparation(backend, scenario, latest) !== 'approve')) continue;
           const marker = backend.lines;
           const issued = Date.now();
           if ((await request('approve/' + epoch, 'POST')).ok) {
@@ -331,6 +422,7 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
       await delay(200);
     }
   } finally {
+    buttons?.close();
     // Revoke the only playback lease and close Radar before stopping the Backend.
     await clearFollowLease().catch(error => console.warn(error.message));
     await request('shutdown', 'POST').catch(() => {});
@@ -347,6 +439,6 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
 }
 
 if (require.main === module) {
-  main(__dirname, { virtual: process.argv.includes("--virtual"), measuredDoorFollow: process.argv.includes("--measured-door-follow") }).catch(error => { console.error('[exhibit] ' + error.message); process.exitCode = 1; });
+  main(__dirname, { virtual: process.argv.includes("--virtual"), measuredDoorFollow: process.argv.includes("--measured-door-follow"), preplay: process.argv.includes("--preplay") }).catch(error => { console.error('[exhibit] ' + error.message); process.exitCode = 1; });
 }
-module.exports = { explicitTransition, requestWithRetry, replaceFollowLease, main, monitor, stopBackend, portReleased, preparation };
+module.exports = { stageApproved, explicitTransition, requestWithRetry, replaceFollowLease, main, monitor, stopBackend, portReleased, preparation };

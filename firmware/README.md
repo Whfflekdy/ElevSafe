@@ -127,7 +127,7 @@ A CLOSED declaration confirms the visual starting position without powering the 
 
 ### Exhibit Serial measured follow
 
-The opt-in Exhibit ESP32 build advertises firmware 0x000203 and CanMeasuredFollow (bit 1024).
+The original measured-follow Exhibit ESP32 build advertises firmware 0x000203 and CanMeasuredFollow (bit 1024).
 The compatible Backend includes ArmMeasuredFollow (bit 2048) in ENABLE_DEMO when
 measured following is configured. The arm may accompany ArmInitialSync, and INHIBIT,
 STOP or a lost device session clears it. The MEASURED_FOLLOW source uses existing
@@ -138,4 +138,19 @@ The Backend owns the Radar approval, epoch, lease and safety decision. It checks
 these before queueing and writing. The ESP32 validates the negotiated arm and its
 own boot, session and request IDs. Serial PING only maintains the device link.
 The new Backend accepts 0x000202 in independent mode. The new measured mode
-requires 0x000203. Keep the original Backend and firmware together for rollback.
+accepts 0x000203 or the stage-capable 0x000204. Keep the original Backend and firmware together for rollback.
+
+### Managed replay on the physical Exhibit
+
+Exhibit 0x000204 adds CanStageStart (4096). The Backend requests ArmStageStart (8192)
+only for managed Serial preplay. The first position still requires the local CLOSED declaration.
+After alignment the Backend sends STAGE_ARM for the current endpoint and request ID.
+Only a fresh two-button chord generates STAGE_START with the same boot, session, endpoint
+and ID. The launcher checks the corresponding Radar session and full selection epoch
+before releasing playback. Ordinary button operation resumes after release.
+
+A planned, stationary transition can recover an endpoint after confirmed INHIBIT
+using STAGE_RESUME. A profile change also requires a fresh STAGE_HANDOFF acknowledgement
+before the previous Backend closes the port. The checkpoint is single use, expires
+15 seconds after inhibition and cannot survive a reboot. Stop or unknown position
+requires local recovery. See [the Exhibit runbook](../deploy/exhibit/RUNBOOK.md).
