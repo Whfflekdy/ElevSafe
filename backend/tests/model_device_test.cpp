@@ -769,6 +769,7 @@ struct StageBoard
 {
     Id boot{77};
     std::atomic_bool declareClosed{}, chord{}, armedForStart{};
+    std::atomic_bool withholdOpenStatus{};
     std::atomic_uint starts{}, moves{}, cuts{};
     HardwareBridge::StageCheckpoint transfer{};
     std::string bytes;
@@ -776,6 +777,7 @@ struct StageBoard
         .estimatedCloseTravel=150, .syncOpenTravel=150, .syncCloseTravel=150, .measuredFollow=true, .stageStart=true},
         [](void* ptr, const Message& m) {
             auto& board = *static_cast<StageBoard*>(ptr);
+            if (m.type == Type::Status && m.state == State::Open && board.withholdOpenStatus) return;
             board.bytes += encode(m).view();
             if (m.type == Type::StageStart) ++board.starts;
             if (m.type == Type::Inhibited) ++board.cuts;
@@ -855,6 +857,7 @@ void serialPreplay()
         check(!bridge.waitReady(200ms) && board.moves == 0, "first boot needs real local declaration");
         board.declareClosed = true;
         check(bridge.waitReady(2s), "204 stage enabled after local CLOSED");
+        board.withholdOpenStatus = true; // ESTIMATED can arrive before the endpoint STATUS.
         board.chord = true; // This press spans alignment and must be released first.
         door.poll(Door::Clock::now());
         check(door.applyInitialSync(Door::Command::Open, true), "stage open accepted");
@@ -862,7 +865,11 @@ void serialPreplay()
         check(eventually([&] { door.poll(Door::Clock::now()); return door.estimated(ticket); }), "open estimate");
         const std::uint64_t epoch = 0x100000001ULL;
         check(!bridge.stageStartPressed(epoch, State::Open), "alignment alone cannot start");
-        check(eventually([&] { return board.armedForStart.load(); }), "board armed for selection");
+        board.withholdOpenStatus = false;
+        check(eventually([&] {
+            check(!bridge.stageStartPressed(epoch, State::Open), "alignment cannot authorize playback");
+            return board.armedForStart.load();
+        }), "board armed for selection");
         std::this_thread::sleep_for(1100ms);
         check(!bridge.stageStartPressed(epoch, State::Open) && !board.starts, "held early chord rejected");
         board.chord = false;
