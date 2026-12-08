@@ -310,6 +310,16 @@ int main(int argc, char** argv)
         expect(count.schedule(origin + std::chrono::seconds(2), true).has_value(), "second outage");
         expect(count.schedule(origin + std::chrono::seconds(4), true).has_value(), "third retry");
         expect(!count.schedule(origin + std::chrono::seconds(6), true), "healthy connection reset global retry cap");
+        std::uint64_t lastEpoch = 10;
+        auto transition = [&](const char* data) {
+            std::istringstream marker(data);
+            return count.consumeSelection(marker, 7, 2000, lastEpoch);
+        };
+        expect(!transition("6 11 2500") && !transition("7 9 2500") && !transition("7 11 1999") &&
+               !transition("7 11 3001") && !transition("7 11 2600 trailing"), "invalid transition");
+        expect(transition("7 11 2500") && !transition("7 11 2500"), "consume selection exactly once");
+        expect(!count.deadline() && count.retries() == 3 && !count.schedule(origin, false),
+               "managed EOF must preserve exhausted fault budget");
         Budget budget;
         budget.schedule(origin, false);
         expect(!budget.schedule(origin + std::chrono::seconds(14), false), "recovery time budget not enforced");

@@ -18,6 +18,7 @@ class Transport
     virtual std::size_t read(std::span<char> dst, Millis now) = 0;
     virtual void close() noexcept = 0;
     virtual void redeclareVirtualClosed() {}
+    virtual void redeclareVirtualOpen() {}
     virtual int positionPermille() const
     {
         return -1;

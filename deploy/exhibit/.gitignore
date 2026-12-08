@@ -1,4 +1,5 @@
 /config.local.json
+/scene-starts.json
 /.runtime/
 /backend/
 /emulator/

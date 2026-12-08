@@ -42,9 +42,18 @@ namespace elevsafe::model
         }
 
         bool safetyHold() const { return safetyHold_; }
-        bool blocksMeasuredFollow() const
+        bool blocksMeasuredFollow(Door::Command target) const
         {
-            return safetyCycle_ || physicalOpen_ || physicalHold_ || remoteHold_ || backendHold_;
+            return physicalOpen_ || physicalHold_ || remoteHold_ || backendHold_ ||
+                (safetyCycle_ && !(safetyHold_ && target == Door::Command::Open));
+        }
+
+        bool finishSafetyCloseAtEndpoint(Door::State state, bool idle)
+        {
+            if (!cClose_ || state != Door::State::Closed || !idle || blocks(Door::Command::Close))
+                return false;
+            applied(Door::Command::Close);
+            return true;
         }
 
         bool blocksBackendCommand(Door::Command command) const

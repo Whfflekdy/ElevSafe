@@ -502,7 +502,7 @@ extern "C" void app_main()
                                      .estimatedCloseTravel = profile.closeRampMs,
                                      .syncOpenTravel = exhibitDemo ? elevsafe::door_timing::initialSyncOpenMs : 0,
                                      .syncCloseTravel = exhibitDemo ? elevsafe::door_timing::closeMs : 0,
-                                     .measuredFollow = exhibitDemo},
+                                     .measuredFollow = exhibitDemo, .stageStart = exhibitDemo},
                                  DeviceIo::send, &io,
                                  true, Device::Esp32Wroom32E, pwmBuild);
 #if ELEVSAFE_UART_DIAGNOSTICS
@@ -561,7 +561,7 @@ extern "C" void app_main()
                 // At startup only, a two-button chord declares the manually positioned CLOSED endpoint.
                 // The gesture itself sends no PWM and ordinary controls require releasing both buttons.
                 const auto selected = exhibitDemo
-                    ? (!controller.integratedDemoEnabled()
+                    ? (!controller.integratedDemoEnabled() && controller.localDeclarationAllowed(now)
                         ? gesture.poll(now, session, stopped, openingButton && closingButton, false,
                                        openingButton && closingButton)
                         : Drive::Off)

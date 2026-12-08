@@ -6,7 +6,7 @@ namespace elevsafe::model
 {
 namespace
 {
-constexpr const char *types[]{"HELLO", "COMMAND", "ACK", "DONE", "STATUS", "EVENT", "FAULT", "PING", "RECOVER", "IDENTIFY", "IDENTITY", "INHIBIT", "INHIBITED", "ENABLE_DEMO", "APPLIED", "ESTIMATED", "BUTTON"};
+constexpr const char *types[]{"HELLO", "COMMAND", "ACK", "DONE", "STATUS", "EVENT", "FAULT", "PING", "RECOVER", "IDENTIFY", "IDENTITY", "INHIBIT", "INHIBITED", "ENABLE_DEMO", "APPLIED", "ESTIMATED", "BUTTON", "STAGE_RESUME", "STAGE_ARM", "STAGE_START", "STAGE_HANDOFF"};
 constexpr const char *commands[]{"NONE", "OPEN", "CLOSE", "HOLD"};
 constexpr const char *sources[]{"NONE", "LOCAL", "REMOTE", "AUTO", "INIT_SYNC", "INIT_SYNC_FAST", "MEASURED_FOLLOW"};
 constexpr const char *states[]{"UNKNOWN", "OPEN", "CLOSED", "OPENING", "CLOSING", "HELD", "STOPPED", "FAULT"};
@@ -201,7 +201,7 @@ std::optional<Message> decode(std::string_view input)
             break;
         }
         case 15: ok = c.number(m.firmware) && m.firmware <= 0xffffff; break;
-        case 16: ok = c.number(m.flags) && (m.flags & ~(ArmMeasuredFollow | CanMeasuredFollow | ArmInitialSync | ExhibitDemo | IntegratedDemo | TimedEstimate | 63u)) == 0; break;
+        case 16: ok = c.number(m.flags) && (m.flags & ~(CanStageStart | ArmStageStart | ArmMeasuredFollow | CanMeasuredFollow | ArmInitialSync | ExhibitDemo | IntegratedDemo | TimedEstimate | 63u)) == 0; break;
         }
         if (!ok)
             return {};
@@ -213,10 +213,20 @@ std::optional<Message> decode(std::string_view input)
     if (!c.input.empty() || seen != (version == 2 ? 0x1ffffu : 0x3fffu) ||
         (m.type >= Type::Identify || (m.type == Type::Status && timed)) != (version == 2))
         return {};
-    constexpr Id armFlags = ArmInitialSync | ArmMeasuredFollow;
+    constexpr Id armFlags = ArmInitialSync | ArmMeasuredFollow | ArmStageStart;
     if ((m.flags & armFlags) && (m.type != Type::EnableDemo || (m.flags & ~armFlags))) return {};
     if ((m.flags & CanMeasuredFollow) && (!(m.flags & ExhibitDemo) || m.device != Device::Esp32Wroom32E ||
-        m.firmware != measuredFollowFirmwareVersion)) return {};
+        (m.firmware != measuredFollowFirmwareVersion && m.firmware != stageFirmwareVersion))) return {};
+    if ((m.flags & CanStageStart) && (!(m.flags & CanMeasuredFollow) || m.firmware != stageFirmwareVersion)) return {};
+    if (m.firmware == stageFirmwareVersion && !(m.flags & CanStageStart) &&
+        !(m.type == Type::Identity && !m.session && m.id && !m.flags)) return {};
+    if (m.type >= Type::StageResume &&
+        (!m.boot || !m.session || !m.id || m.flags || m.device != Device::Unknown || m.firmware ||
+         m.opened || m.closed || m.fault || m.stopped || m.reason != Reason::None ||
+         m.command != Command::None || m.source != Source::None ||
+         (m.type != Type::StageHandoff && m.state != State::Open && m.state != State::Closed) ||
+         (m.type == Type::StageHandoff && m.state != State::Unknown) ||
+         ((m.type == Type::StageResume || m.type == Type::StageHandoff) != bool(m.active)))) return {};
     if ((m.flags & IntegratedDemo) && !timed) return {};
     if ((m.flags & ExhibitDemo) && !(m.flags & IntegratedDemo)) return {};
     if (timed && ((m.type != Type::Status && m.type != Type::Identity && m.type != Type::Inhibited) ||

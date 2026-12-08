@@ -33,6 +33,8 @@
 #include <limits>
 #include <iomanip>
 #include <iostream>
+#include <fstream>
+#include <sstream>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -784,12 +786,33 @@ int main(int argc, char** argv)
     {
         namespace model = elevsafe::model;
         std::unique_ptr<model::HardwareBridge> device;
+        const char* startEndpoint = std::getenv("ELEVSAFE_VIRTUAL_PREPLAY");
+        const bool virtualPreplay = startEndpoint && !modelPort && exhibitInitialSync && modelFeedback && timedFeedback &&
+            (std::string_view(startEndpoint) == "OPEN" || std::string_view(startEndpoint) == "CLOSED") && launcherStop;
+        const char* serialOption = std::getenv("ELEVSAFE_SERIAL_PREPLAY");
+        const bool serialPreplay = serialOption && std::string_view(serialOption) == "1" && modelPort &&
+            exhibitDemo && exhibitInitialSync && measuredFollowEnabled && timedFeedback && launcherStop;
+        if (serialOption && !serialPreplay) throw std::runtime_error("Invalid serial preplay configuration");
+        const bool preplay = virtualPreplay || serialPreplay;
+        std::optional<model::HardwareBridge::StageCheckpoint> transferred;
+        if (const char* proof = std::getenv("ELEVSAFE_STAGE_HANDOFF"); serialPreplay && proof && *proof)
+        {
+            model::HardwareBridge::StageCheckpoint value;
+            std::istringstream fields(proof);
+            std::string endpoint, extra;
+            if (!(fields >> value.boot >> value.session >> value.inhibit >> endpoint) || fields >> extra ||
+                !value.boot || !value.session || !value.inhibit || (endpoint != "OPEN" && endpoint != "CLOSED"))
+                throw std::runtime_error("Invalid stage handoff");
+            value.endpoint = endpoint == "OPEN" ? model::State::Open : model::State::Closed;
+            transferred = value;
+        }
+        if (startEndpoint && !virtualPreplay) throw std::runtime_error("Invalid virtual preplay configuration");
         if (timedFeedback)
         {
             using Mode = model::HardwareBridge::FeedbackMode;
             if (modelPort)
                 device = std::make_unique<model::HardwareBridge>(model::serialTransport(*modelPort), exhibitDemo ? Mode::ExhibitSerial : Mode::TimedSerial, exhibitInitialSync,
-                    false, measuredFollowEnabled);
+                    false, measuredFollowEnabled, serialPreplay);
             else
                 device = std::make_unique<model::HardwareBridge>(std::make_unique<model::VirtualTransport>(
                     model::Settings{.integratedDemo = true,
@@ -797,7 +820,8 @@ int main(int argc, char** argv)
                         .exhibitDemo = exhibitDemo,
                         .estimatedCloseTravel = exhibitDemo ? elevsafe::door_timing::closeMs : 0,
                         .syncOpenTravel = exhibitInitialSync ? elevsafe::door_timing::initialSyncOpenMs : 0,
-                        .syncCloseTravel = exhibitInitialSync ? elevsafe::door_timing::initialSyncCloseMs : 0}, true),
+                        .syncCloseTravel = exhibitInitialSync ? elevsafe::door_timing::initialSyncCloseMs : 0}, true,
+                    virtualPreplay && std::string_view(startEndpoint) == "OPEN" ? model::Drive::Open : model::Drive::Close),
                     exhibitDemo ? Mode::ExhibitVirtual : Mode::TimedVirtual, exhibitInitialSync,
                     exhibitInitialSync && std::getenv("ELEVSAFE_EXHIBIT_VIRTUAL_REPLAY") != nullptr, measuredFollowEnabled);
         }
@@ -827,14 +851,16 @@ int main(int argc, char** argv)
         std::uint64_t lastFollowEpoch = 0;
         if (managedExhibit)
         {
-            exhibitStopWatcher = std::jthread([path = std::filesystem::path(stopFile), bridge = device.get()](std::stop_token stop) {
+            exhibitStopWatcher = std::jthread([path = std::filesystem::path(stopFile), bridge = device.get(), serialPreplay](std::stop_token stop) {
                 while (!stop.stop_requested())
                 {
                     std::error_code error;
                     if (std::filesystem::is_regular_file(path, error))
                     {
                         std::osyncstream(std::cerr) << "[exhibit-launcher] shutdown requested\n";
-                        if (bridge) bridge->requestInhibit(true);
+                        if (serialPreplay && std::filesystem::is_regular_file(path.string() + ".handoff", error))
+                            bridge->requestStageHandoff();
+                        else if (bridge) bridge->requestInhibit(true);
                         radarStop.store(true, std::memory_order_relaxed);
                         return;
                     }
@@ -843,6 +869,7 @@ int main(int argc, char** argv)
             });
         }
         elevsafe::RadarReconnectBudget retryBudget;
+        std::uint64_t lastTransitionEpoch{};
         // Accessed only by the Radar owner thread, including its synchronous callbacks.
         bool arrivalPending = emulatorAutoCycle;
         std::optional<elevsafe::sp::DoorState> reconnectDoorState;
@@ -906,6 +933,7 @@ int main(int argc, char** argv)
             std::optional<model::HardwareBridge::Ticket> remoteTicket;
             model::ExhibitDoorCycle exhibitCycle;
             model::ExhibitMeasuredFollow measuredFollow;
+            std::optional<model::HardwareBridge::Ticket> automaticCloseTicket;
             bool followReplay = session == 1;
             bool followManual = false;
             const auto followDeviceEpoch = feedbackDoor ? feedbackDoor->deviceEpoch() : 0;
@@ -920,6 +948,10 @@ int main(int argc, char** argv)
                 device->disarmInitialSync();
                 std::osyncstream(std::cerr) << "[initial-sync] cancelled\n";
             };
+            std::uint64_t stageEpoch{};
+            std::optional<model::HardwareBridge::Ticket> stageTicket;
+            bool stageAligned = false, startPressed = false;
+            bool publishedStage = false;
             bool syncDeviceReady = false;
             const auto dashboardState = [&] { return virtualDoor.dashboardState(); };
             const auto serviceDoor = [&](Door::Time now)
@@ -927,6 +959,16 @@ int main(int argc, char** argv)
                 if (feedbackDoor)
                 {
                     feedbackDoor->poll(now);
+                    if (automaticCloseTicket)
+                    {
+                        if (feedbackDoor->estimated(*automaticCloseTicket) && feedbackDoor->applied(*automaticCloseTicket))
+                        {
+                            measuredFollow.systemClosed();
+                            automaticCloseTicket.reset();
+                        }
+                        else if (feedbackDoor->ticket() != automaticCloseTicket)
+                            automaticCloseTicket.reset();
+                    }
                     if (device->incompatibleMeasuredFollow())
                         throw std::runtime_error("Serial measured door follow requires Exhibit firmware 0x000203 and CanMeasuredFollow. Use the matching pair or run without the option.");
                     if (initialSync.pending())
@@ -1061,38 +1103,56 @@ int main(int argc, char** argv)
                                 << (state == Door::State::Open ? "OPEN" : "CLOSED") << '\n';
                         }
                     }
+                    if (measuredFollowEnabled && !initialSync.pending() && !consumed && localAllowed &&
+                        doorArbitration.closeObservationReady(now) &&
+                        exhibitCycle.finishSafetyCloseAtEndpoint(feedbackDoor->state(), !feedbackDoor->ticket()))
+                    {
+                        measuredFollow.systemClosed();
+                        consumed = true;
+                        std::osyncstream(std::cerr) << "[measured-follow] C CLOSE already at confirmed CLOSED; no command issued\n";
+                    }
                     if (exhibitDemo && !initialSync.pending() && !consumed &&
                         exhibitCycle.closeDue(now, fresh && virtualDoor.state() == Door::State::Open,
                             doorArbitration.closeObservationReady(now), !measuredFollowEnabled) &&
                         feedbackDoor->applyExhibitAuto(Door::Command::Close))
                     {
                         exhibitCycle.applied(Door::Command::Close);
+                        if (measuredFollowEnabled) automaticCloseTicket = feedbackDoor->ticket();
                         consumed |= measuredFollowEnabled;
                     }
                     if (measuredFollowEnabled)
                     {
                         using Phase = model::ExhibitInitialSync::Phase;
                         const auto approval = measuredFollow.authorization(followLease,
-                            followReplay && feedbackDoor->deviceEpoch() == followDeviceEpoch,
-                            lastFollowEpoch, now, *lastRadarObservationAt);
+                            followReplay, lastFollowEpoch, now, *lastRadarObservationAt,
+                            feedbackDoor->deviceEpoch() == followDeviceEpoch);
                         std::string_view blocked;
-                        if (exhibitCycle.safetyHold()) blocked = "safety HOLD";
-                        else if (!approval || !approval->valid()) blocked = "replay lease or freshness";
-                        else if (consumed || !localAllowed || exhibitCycle.blocksMeasuredFollow() ||
+                        if (!approval) blocked = "replay authority unavailable";
+                        else if (!approval->valid()) blocked = Door::Clock::now() >= *lastRadarObservationAt + std::chrono::seconds(1)
+                            ? "radar observation stale" : "command deadline elapsed";
+                        else if (consumed || !localAllowed || exhibitCycle.blocksMeasuredFollow(Door::Command::Open) ||
                             feedbackDoor->busyForMeasuredFollow()) blocked = "control or motion active";
                         else if (initialSync.phase() != Phase::Complete &&
                             !(followManual && initialSync.phase() == Phase::Cancelled)) blocked = "initial synchronization";
-                        else if (!doorArbitration.closeObservationReady(now) ||
-                            feedbackDoor->state() == Door::State::Unknown) blocked = "observation or device not ready";
+                        else if (feedbackDoor->state() == Door::State::Unknown) blocked = "device position unknown";
+                        std::optional<Door::Command> goal;
+                        if (blocked.empty())
+                        {
+                            goal = measuredFollow.target(feedbackDoor->state());
+                            if (goal == Door::Command::Close && exhibitCycle.blocksMeasuredFollow(*goal))
+                                blocked = "safety HOLD blocks measured CLOSE";
+                            else if (goal == Door::Command::Close && !doorArbitration.closeObservationReady(now))
+                                blocked = "close observation not ready";
+                        }
                         if (blocked != followBlocked)
                         {
                             std::osyncstream(std::cerr) << "[measured-follow] "
                                 << (blocked.empty() ? "ready" : blocked) << " session=" << session << '\n';
                             followBlocked = blocked;
                         }
-                        if (!blocked.empty()) measuredFollow.pause();
-                        else if (const auto goal = measuredFollow.target(feedbackDoor->state());
-                            goal && feedbackDoor->applyMeasuredFollow(*goal, *approval))
+                        // A direction veto keeps valid observations while the safety HOLD remains active.
+                        if (!blocked.empty() && !goal) measuredFollow.pause();
+                        if (blocked.empty() && goal && feedbackDoor->applyMeasuredFollow(*goal, *approval))
                         {
                             std::osyncstream(std::cerr) << "[measured-follow] submitted command=" << Door::name(*goal)
                                 << " ticket=" << *feedbackDoor->ticket() << '\n';
@@ -1117,6 +1177,57 @@ int main(int argc, char** argv)
             };
             const auto tickDoor = [&]
             {
+                if (!radarTimestamp && preplay && feedbackDoor && !radarStop.load())
+                {
+                    feedbackDoor->poll(Door::Clock::now());
+                    std::ifstream file(std::string(stopFile) + ".stage");
+                    std::uint64_t owner{}, epoch{};
+                    std::string endpoint, trailing;
+                    if (!(file >> owner >> epoch >> endpoint) || file >> trailing || !epoch || owner != session ||
+                        (endpoint != "OPEN" && endpoint != "CLOSED")) return;
+                    if (stageEpoch && stageEpoch != epoch) return;
+                    if (serialPreplay && device->incompatibleMeasuredFollow())
+                        throw std::runtime_error("Serial preplay requires Exhibit 0x000204 with CanStageStart");
+                    if (serialPreplay) device->resumeStage(session == 1 ? transferred : std::nullopt);
+                    const auto position = feedbackDoor->state();
+                    // A selected PCR has no passenger or measured-door observations before frame zero.
+                    // Publish only to the dashboard. Radar freshness and motion authority stay unset.
+                    if (!publishedStage || lastPublishedState != dashboardState())
+                    {
+                        const auto state = Door::name(dashboardState());
+                        if (periodic)
+                            periodic->observe(0, {}, state, std::nullopt, elevsafe::sp::DoorState::UNKNOWN);
+                        else if (!websocket->publishSnapshot(elevsafe::trackingSnapshot(0, {},
+                            std::chrono::system_clock::now(), state, std::nullopt, includeLost, elevsafe::sp::DoorState::UNKNOWN)))
+                            throw std::runtime_error("preplay dashboard publish failed");
+                        lastPublishedState = dashboardState();
+                        publishedStage = true;
+                    }
+                    if (serialPreplay && stageAligned && (position != (endpoint == "OPEN" ? Door::State::Open : Door::State::Closed) ||
+                        websocket->remoteDoorHasPriority()))
+                        throw std::runtime_error("Stage endpoint or control ownership changed before playback");
+                    if (position == Door::State::Unknown || websocket->remoteDoorHasPriority()) return;
+                    if (!stageEpoch && session > 1 && !device->takeReplayDeclaration()) return;
+                    stageEpoch = epoch;
+                    const bool open = endpoint == "OPEN";
+                    if (position == (open ? Door::State::Open : Door::State::Closed) &&
+                        (!stageTicket || (feedbackDoor->applied(*stageTicket) && feedbackDoor->estimated(*stageTicket))))
+                    {
+                        if (!stageAligned)
+                            std::osyncstream(std::cerr) << "[preplay] aligned " << session << ' ' << epoch << ' ' << endpoint << '\n';
+                        stageAligned = true;
+                        if (serialPreplay && !startPressed && device->stageStartPressed(epoch,
+                            open ? model::State::Open : model::State::Closed))
+                        {
+                            startPressed = true;
+                            std::osyncstream(std::cerr) << "[preplay] pressed " << session << ' ' << epoch << ' ' << endpoint << '\n';
+                        }
+                    }
+                    else if (!stageTicket && !stageAligned && feedbackDoor->applyInitialSync(
+                        open ? Door::Command::Open : Door::Command::Close, true))
+                        stageTicket = feedbackDoor->ticket();
+                    return;
+                }
                 if (!radarTimestamp) return;
                 const auto now = Door::Clock::now();
                 serviceDoor(now); // With no fresh frame, only manual requests and ongoing motion are serviced.
@@ -1152,12 +1263,14 @@ int main(int argc, char** argv)
             std::optional<elevsafe::sp::DoorState> lastDoorState;
             client.setFrameCallback([&pipeline, &client, &signal, &abProfile, benchmarkMode, quietFrames,
                 &summaryPrinted, &lastRadarObservationAt, reconnectEnabled, &firstTimestamp, &lastDoorState, &tracking, &websocket, &snapshotsPublished, &periodic,
-                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &measuredDoorState, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor, exhibitInitialSync, viewEstimator, &device, &retryBudget, session, &lastCRequest, &lastCInput, managedExhibit, &reconnectDoorState, &followReplay, &measuredFollow, measuredFollowEnabled](const elevsafe::RadarFrame& frame)
+                emulatorDoorSim, modelFeedback, timedFeedback, exhibitDemo, &exhibitCycle, &initialSync, &radarTimestamp, &radarTracks, &measuredDoorState, &newRadarObservation, &dispatch, &serviceDoor, &doorArbitration, &virtualDoor, exhibitInitialSync, viewEstimator, &device, &retryBudget, session, &lastCRequest, &lastCInput, managedExhibit, preplay, serialPreplay, &stageAligned, &startPressed, &reconnectDoorState, &followReplay, &measuredFollow, measuredFollowEnabled](const elevsafe::RadarFrame& frame)
             {
                 if (!benchmarkMode && !firstTimestamp)
                 {
                     firstTimestamp = frame.timestampUs;
-                    const bool declaredReplay = exhibitInitialSync && session > 1 && device->takeReplayDeclaration();
+                    if (preplay && (!stageAligned || (serialPreplay && (!startPressed || !device->ready() || websocket->remoteDoorHasPriority()))))
+                        throw std::runtime_error("Radar frame before stage approval");
+                    const bool declaredReplay = exhibitInitialSync && session > 1 && (preplay ? stageAligned : device->takeReplayDeclaration());
                     // The confirmed, approved replay has a fresh B observation history.
                     if (signal && session > 1 && reconnectDoorState && !(managedExhibit && declaredReplay))
                         signal->seedDoorState(*reconnectDoorState);
@@ -1168,6 +1281,11 @@ int main(int argc, char** argv)
                         // A locally confirmed replay is a new recovery epoch. Plain reconnects never reset it.
                         retryBudget = {};
                         std::osyncstream(std::cerr) << "[initial-sync] armed for replay session=" << session << '\n';
+                    }
+                    if (preplay)
+                    {
+                        initialSync.alignedBeforePlayback();
+                        device->disarmInitialSync();
                     }
                 }
                 using Profile = elevsafe::AbProfile;
@@ -1346,13 +1464,18 @@ int main(int argc, char** argv)
             const auto finishFeedback = [&](bool allowReplay)
             {
                 measuredFollow.revoke();
-                if (feedbackEnded || !feedbackDoor || (timedFeedback && !radarTimestamp)) return;
+                if (feedbackEnded || !feedbackDoor || (timedFeedback && !radarTimestamp && !preplay)) return;
                 feedbackEnded = true;
                 const bool prepareReplay = allowReplay && exhibitInitialSync && reconnectEnabled &&
-                    feedbackDoor->state() == Door::State::Closed && !feedbackDoor->ticket() &&
-                    !exhibitCycle.safetyHold() && !websocket->remoteDoorHasPriority();
-                if (feedbackDoor->endRadar(prepareReplay))
+                    (feedbackDoor->state() == Door::State::Closed || (preplay && feedbackDoor->state() == Door::State::Open)) &&
+                    (!feedbackDoor->ticket() || (preplay && feedbackDoor->estimated(*feedbackDoor->ticket()))) &&
+                    (preplay || !exhibitCycle.safetyHold()) && !websocket->remoteDoorHasPriority();
+                if (preplay)
+                    std::osyncstream(std::cerr) << "[preplay] released " << session << ' '
+                        << (prepareReplay ? Door::name(feedbackDoor->state()) : "UNKNOWN") << '\n';
+                if (feedbackDoor->endRadar(prepareReplay, preplay))
                     std::osyncstream(std::cerr) << "[initial-sync] waiting for CLOSED declaration between replays\n";
+                else if (serialPreplay && allowReplay) device->waitForLocalStageRecovery();
             };
             const auto tick = [&]
             {
@@ -1490,6 +1613,34 @@ int main(int argc, char** argv)
             if (radarStop.load(std::memory_order_relaxed) || profileDiagnostics.cancelled)
             { result = 0; break; }
             if (!elevsafe::RetinaClient::retryable(profileDiagnostics, reconnectEof)) break;
+            // Only a fresh, explicit GUI selection bound to this Backend and Radar session
+            // can explain a clean EOF. The launcher polls the Emulator asynchronously.
+            if (managedExhibit && profileDiagnostics.connected && profileDiagnostics.stage == "eof" &&
+                profileDiagnostics.bufferedBytes == 0 && std::getenv("ELEVSAFE_EXHIBIT_SELECTION_EVENTS"))
+            {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(700);
+                bool selected = false;
+                do
+                {
+                    std::ifstream marker(std::string(stopFile) + ".transition");
+                    const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    if (retryBudget.consumeSelection(marker, session, wall, lastTransitionEpoch))
+                    {
+                        selected = true;
+                        break;
+                    }
+                    if (radarStop.load(std::memory_order_relaxed)) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                } while (std::chrono::steady_clock::now() < until);
+                if (selected)
+                {
+                    std::osyncstream(std::cerr) << "[radar] managed transition epoch=" << lastTransitionEpoch
+                        << " after_session=" << session << '\n';
+                    if (lastDoorState) reconnectDoorState = lastDoorState;
+                    continue;
+                }
+            }
             const auto next = retryBudget.schedule(elevsafe::RadarReconnectBudget::Clock::now(), profileDiagnostics.connected);
             if (!next)
             {

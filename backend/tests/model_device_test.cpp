@@ -6,6 +6,13 @@
 #include "model_diagnostics.h"
 #include "virtual_transport.h"
 #include "../../firmware/boards/esp32_devkitc/main/board_logic.h"
+#include <fstream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -756,6 +763,147 @@ public:
 private:
     VirtualTransport device_;
 };
+
+// Real wire codec, HardwareBridge worker and ESP32 controller; only GPIO, PWM and UART are simulated.
+struct StageBoard
+{
+    Id boot{77};
+    std::atomic_bool declareClosed{}, chord{}, armedForStart{};
+    std::atomic_bool withholdOpenStatus{};
+    std::atomic_uint starts{}, moves{}, cuts{};
+    HardwareBridge::StageCheckpoint transfer{};
+    std::string bytes;
+    Controller core{boot, {.integratedDemo=true, .estimatedTravel=150, .exhibitDemo=true,
+        .estimatedCloseTravel=150, .syncOpenTravel=150, .syncCloseTravel=150, .measuredFollow=true, .stageStart=true},
+        [](void* ptr, const Message& m) {
+            auto& board = *static_cast<StageBoard*>(ptr);
+            if (m.type == Type::Status && m.state == State::Open && board.withholdOpenStatus) return;
+            board.bytes += encode(m).view();
+            if (m.type == Type::StageStart) ++board.starts;
+            if (m.type == Type::Inhibited) ++board.cuts;
+        }, this, false, Device::Esp32Wroom32E, true};
+};
+
+class StageWire final : public Transport
+{
+public:
+    explicit StageWire(StageBoard& board) : board_(board) {}
+    void open(Millis) override { board_.bytes = std::string(encode({Type::Hello, board_.boot, 0}).view()); }
+    void close() noexcept override {}
+    void write(std::string_view data, Millis now) override
+    {
+        decoder_.feed(data, [&](auto m) {
+            if (!m) throw std::runtime_error("Invalid host wire record");
+            board_.core.receive(now, *m);
+            if (m->type == Type::Command) ++board_.moves;
+            if (m->type == Type::StageArm) board_.armedForStart = true;
+            if (m->type == Type::StageHandoff)
+                board_.transfer = {m->boot, m->session, m->id, State::Closed};
+        });
+    }
+    std::size_t read(std::span<char> data, Millis now) override
+    {
+        const bool pressed = board_.chord.load();
+        board_.core.sample(now, {.openButton=pressed, .closeButton=pressed});
+        if (board_.declareClosed.load() && board_.core.declareInitialPosition(Drive::Close))
+            board_.declareClosed = false;
+        board_.core.timedDriveApplied(now, board_.core.output().drive, true);
+        const auto n = std::min(data.size(), board_.bytes.size());
+        std::copy_n(board_.bytes.begin(), n, data.begin());
+        board_.bytes.erase(0, n);
+        return n;
+    }
+private:
+    StageBoard& board_;
+    Decoder decoder_;
+};
+
+void stageCheckpointFences()
+{
+    for (const bool stop : {false, true})
+    {
+        StageBoard board;
+        auto& device = board.core;
+        device.sample(1, {});
+        device.sample(50, {});
+        device.receive(50, {Type::Hello, board.boot, 9});
+        check(device.declareInitialPosition(Drive::Close), "local reference");
+        Message enable{Type::EnableDemo, board.boot, 9};
+        enable.flags = ArmInitialSync | ArmMeasuredFollow | ArmStageStart;
+        device.receive(51, enable);
+        device.receive(55, {Type::Inhibit, board.boot, 9, 1});
+        Message resume{Type::StageResume, board.boot, 9, 1};
+        resume.state = State::Closed;
+        resume.active = 8; // A different host session cannot use this checkpoint.
+        device.receive(56, resume);
+        check((device.status().flags & InhibitLatched) && !device.localDeclarationAllowed(56), "wrong owner");
+        if (stop) device.sample(57, {.stop=true});
+        resume.active = 9;
+        device.receive(stop ? 58 : 15056, resume);
+        check(!(device.status().flags & (Recovered | MotionReady | OutputAllowed)), "expired or stopped checkpoint");
+        check(device.output().drive == Drive::Off && !board.starts, "invalid resume leaves PWM and replay off");
+    }
+}
+
+void serialPreplay()
+{
+    using namespace std::chrono_literals;
+    using Mode = HardwareBridge::FeedbackMode;
+    using Door = elevsafe::DoorSimulation;
+    StageBoard board;
+    {
+        HardwareBridge bridge(std::make_unique<StageWire>(board), Mode::ExhibitSerial, true, false, true, true);
+        FeedbackDoor door(bridge);
+        check(!bridge.waitReady(200ms) && board.moves == 0, "first boot needs real local declaration");
+        board.declareClosed = true;
+        check(bridge.waitReady(2s), "204 stage enabled after local CLOSED");
+        board.withholdOpenStatus = true; // ESTIMATED can arrive before the endpoint STATUS.
+        board.chord = true; // This press spans alignment and must be released first.
+        door.poll(Door::Clock::now());
+        check(door.applyInitialSync(Door::Command::Open, true), "stage open accepted");
+        const auto ticket = *door.ticket();
+        check(eventually([&] { door.poll(Door::Clock::now()); return door.estimated(ticket); }), "open estimate");
+        const std::uint64_t epoch = 0x100000001ULL;
+        check(!bridge.stageStartPressed(epoch, State::Open), "alignment alone cannot start");
+        board.withholdOpenStatus = false;
+        check(eventually([&] {
+            check(!bridge.stageStartPressed(epoch, State::Open), "alignment cannot authorize playback");
+            return board.armedForStart.load();
+        }), "board armed for selection");
+        std::this_thread::sleep_for(1100ms);
+        check(!bridge.stageStartPressed(epoch, State::Open) && !board.starts, "held early chord rejected");
+        board.chord = false;
+        std::this_thread::sleep_for(100ms);
+        board.chord = true;
+        check(eventually([&] { return bridge.stageStartPressed(epoch, State::Open); }), "fresh chord reached host");
+        check(board.starts == 1 && !bridge.stageStartPressed(epoch+1, State::Open), "single epoch-bound start");
+        board.chord = false;
+        check(door.endRadar(true, true), "settled OPEN eligible for planned cut");
+        check(eventually([&] { return bridge.drainFeedback().inhibit == HardwareBridge::InhibitState::Confirmed; }), "first cut acknowledged");
+        check(eventually([&] { bridge.resumeStage({}); return bridge.ready(); }), "resume OPEN without local declaration");
+        check(bridge.takeReplayDeclaration(), "open checkpoint recovered");
+        door.poll(Door::Clock::now());
+        check(door.applyInitialSync(Door::Command::Close, true), "stage close accepted");
+        const auto closing = *door.ticket();
+        check(eventually([&] { door.poll(Door::Clock::now()); return door.estimated(closing); }), "close estimate");
+        check(!bridge.stageStartPressed(epoch+1, State::Closed), "previous chord not replayed");
+        check(door.endRadar(true, true), "closed transfer eligible");
+        check(eventually([&] { return bridge.drainFeedback().inhibit == HardwareBridge::InhibitState::Confirmed; }), "second cut");
+        bridge.requestStageHandoff();
+        check(eventually([&] { return bridge.drainFeedback().inhibit == HardwareBridge::InhibitState::Confirmed; }), "profile handoff fresh INHIBIT");
+    }
+    {
+        HardwareBridge next(std::make_unique<StageWire>(board), Mode::ExhibitSerial, true, false, true, true);
+        auto wrong = board.transfer;
+        ++wrong.boot;
+        check(!next.waitReady(200ms), "replacement cannot fabricate CLOSED");
+        next.resumeStage(wrong);
+        check(!next.waitReady(150ms), "wrong boot cannot recover");
+        check(eventually([&] { next.resumeStage(board.transfer); return next.ready(); }), "replacement recovers one-use checkpoint");
+        check(!next.stageStartPressed(1, State::Closed), "replacement waits for own start");
+    }
+    check(board.cuts >= 4 && board.moves == 2 && board.starts == 1, "gates preserve command count");
+}
 
 void integratedBridge()
 {
@@ -1843,6 +1991,68 @@ void measuredFollowSerial()
     check(board.output().drive == Drive::Off, "previous arm cannot leak across INHIBIT");
 }
 
+void measuredFollowLeaseRevocation()
+{
+    using namespace std::chrono;
+    using Follow = ExhibitMeasuredFollow;
+    using Clock = Follow::Clock;
+    const auto path = std::filesystem::temp_directory_path() /
+        ("elevsafe-follow-revocation-" + std::to_string(Clock::now().time_since_epoch().count()));
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{path};
+    Follow follow;
+    std::uint64_t lastEpoch{};
+    const auto write = [&](unsigned epoch, milliseconds ttl) {
+        auto wall = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        std::ofstream(path) << epoch << ' ' << wall << ' ' << wall + ttl.count() << '\n';
+    };
+    const auto read = [&] {
+        auto now = Clock::now();
+        return follow.authorization(path, true, lastEpoch, now, now);
+    };
+    const auto acquire = [&] {
+        write(41, 1500ms);
+        auto authorization = read();
+        check(authorization && authorization->valid(), "valid measured lease");
+        return *authorization;
+    };
+
+    auto original = acquire();
+    write(42, 1500ms);
+    check(!read() && !original.current->load(), "epoch change revokes in-flight authority");
+    original = acquire();
+    write(41, 0ms);
+    check(!read() && !original.current->load(), "expired lease revokes in-flight authority");
+    original = acquire();
+    std::filesystem::remove(path);
+    check(!read() && !original.current->load(), "explicit removal revokes immediately");
+    original = acquire();
+    std::ofstream(path) << "41 invalid\n";
+    check(!read() && !original.current->load(), "malformed lease revokes immediately");
+#ifdef _WIN32
+    const auto lock = [&] {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(h != INVALID_HANDLE_VALUE, "test sharing violation");
+        return h;
+    };
+    original = acquire();
+    std::jthread unlock([h = lock()] { std::this_thread::sleep_for(5ms); CloseHandle(h); });
+    auto recovered = read();
+    check(recovered && recovered->valid() && recovered->current == original.current,
+          "brief sharing violation preserves active command after a verified reread");
+    unlock.join();
+    auto h = lock();
+    auto denied = read();
+    CloseHandle(h);
+    check(!denied && !original.current->load(), "persistent sharing violation fails closed");
+    original = acquire();
+    h = lock();
+    std::this_thread::sleep_for(1510ms);
+    auto expired = read();
+    CloseHandle(h);
+    check(!expired && !original.current->load(), "sharing failure cannot carry expired authority");
+#endif
+}
+
 void measuredFollowVirtual()
 {
     using Follow = ExhibitMeasuredFollow;
@@ -1888,6 +2098,25 @@ void measuredFollowVirtual()
     follow.observe(Follow::RadarState::OPEN);
     check(follow.target(Door::State::Closed) == Door::Command::Open &&
           !follow.target(Door::State::Closing), "OPEN target but no automatic reversal");
+    follow.systemClosed();
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(!follow.target(Door::State::Closed), "automatic close survives old OPEN");
+    for (auto intermediate : {Follow::RadarState::OPENING, Follow::RadarState::CLOSING, Follow::RadarState::UNKNOWN})
+    {
+        follow.observe(Follow::RadarState::CLOSED);
+        follow.observe(intermediate);
+        for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+        check(!follow.target(Door::State::Closed), "single CLOSED and direction cannot release automatic close");
+    }
+    follow.revoke();
+    renew();
+    check(read(follow).has_value(), "recover same epoch");
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(!follow.target(Door::State::Closed), "lease interruption preserves automatic close");
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::CLOSED);
+    check(follow.target(Door::State::Open) == Door::Command::Close, "stable CLOSED permits normal close");
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(follow.target(Door::State::Closed) == Door::Command::Open, "new cycle can open");
     const auto reach = [&](Door::Command command, Door::State target) {
         door.poll(Door::Clock::now());
         renew();
@@ -1909,18 +2138,43 @@ void measuredFollowVirtual()
     ExhibitDoorCycle cycle;
     const auto now = Door::Clock::now();
     cycle.remoteApplied(Door::Command::Hold);
-    check(cycle.blocksMeasuredFollow(), "remote HOLD survives owner release");
+    check(cycle.blocksMeasuredFollow(Door::Command::Open) && cycle.blocksMeasuredFollow(Door::Command::Close),
+          "remote HOLD survives owner release for both directions");
     cycle.remoteApplied(Door::Command::Open);
     check(!cycle.closeDue(now, true, true, false) &&
           !cycle.closeDue(now + Door::openHoldDuration + seconds(1), true, true, false),
           "measured mode disables normal dwell");
     cycle.observeSafety(true, false);
     cycle.observeSafety(false, false);
-    check(cycle.safetyHold() && cycle.blocksMeasuredFollow() &&
+    check(cycle.safetyHold() && !cycle.blocksMeasuredFollow(Door::Command::Open) &&
+          cycle.blocksMeasuredFollow(Door::Command::Close) &&
           !cycle.closeDue(now, true, true, false), "C NONE cannot clear safety HOLD");
+    follow.pause();
+    for (int i = 1; i <= 3; ++i)
+    {
+        follow.observe(Follow::RadarState::OPEN);
+        check((follow.target(Door::State::Closed) == Door::Command::Open) == (i == 3),
+              "safety HOLD permits opening only after three B OPEN frames");
+    }
+    cycle.backendApplied(Door::Command::Hold);
+    check(cycle.blocksMeasuredFollow(Door::Command::Open), "manual HOLD still prevents measured OPEN");
+    cycle.backendApplied(Door::Command::Open);
     cycle.observeSafety(false, true);
-    check(cycle.closeDue(now, true, true, false) && cycle.blocksMeasuredFollow(),
+    check(cycle.closeDue(now, true, true, false) && cycle.blocksMeasuredFollow(Door::Command::Open),
           "C CLOSE stays active with measured policy enabled");
+    check(!cycle.finishSafetyCloseAtEndpoint(Door::State::Open, true) &&
+          !cycle.finishSafetyCloseAtEndpoint(Door::State::Closed, false),
+          "an open model or an outstanding ticket cannot satisfy C CLOSE");
+    check(cycle.finishSafetyCloseAtEndpoint(Door::State::Closed, true) &&
+          !cycle.finishSafetyCloseAtEndpoint(Door::State::Closed, true) &&
+          !cycle.blocksMeasuredFollow(Door::Command::Open), "confirmed CLOSED consumes safety CLOSE once");
+    follow.systemClosed();
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(!follow.target(Door::State::Closed), "old OPEN cannot reopen after a satisfied safety CLOSE");
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::CLOSED);
+    check(!follow.target(Door::State::Closed), "observed CLOSED rearms without motion");
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(follow.target(Door::State::Closed) == Door::Command::Open, "a new OPEN can follow");
 }
 
 int main()
@@ -1940,10 +2194,13 @@ int main()
         exhibitSyncProtocol();
         exhibitPhysicalTakeover();
         exhibitReplayDeclaration();
+        measuredFollowLeaseRevocation();
         measuredFollowVirtual();
         measuredFollowSerial();
         measuredFollowSerialBridge();
         exhibitDwell();
+        stageCheckpointFences();
+        serialPreplay();
         integratedBridge();
         timedBenchDiagnostic();
         esp32TimedInputs();

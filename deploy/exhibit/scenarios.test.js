@@ -9,7 +9,22 @@ const crypto = require('node:crypto');
 const net = require('node:net');
 const { setTimeout: delay } = require('node:timers/promises');
 const { scenarios } = require('./scenarios');
-const { requestWithRetry, replaceFollowLease, preparation, stopBackend, portReleased } = require('./scenario-runner');
+const { stageApproved, requestWithRetry, replaceFollowLease, preparation, stopBackend, portReleased } = require('./scenario-runner');
+
+test('serial playback needs its own endpoint and fresh physical chord for the current session and epoch', () => {
+  const device = { ready: true, radarConnected: true, radarSession: 8, aligned: '8 33 OPEN' };
+  const state = { count: 1, phase: 'waiting', epoch: '33', selectionEpoch: '33' };
+  const accepted = (patch, selection = state) =>
+    stageApproved({ ...device, ...patch }, selection, '33', 'OPEN', '33', false);
+  assert.equal(accepted({}), false); // A valid virtual keyboard confirmation cannot start Serial.
+  for (const pressed of ['7 33 OPEN', '8 32 OPEN', '8 33 CLOSED']) assert.equal(accepted({ pressed }), false);
+  const chord = { pressed: '8 33 OPEN' };
+  assert.equal(accepted(chord), true);
+  for (const invalid of [{ ready: false }, { deviceLost: true }, { done: true }, { aligned: undefined }])
+    assert.equal(accepted({ ...chord, ...invalid }), false);
+  assert.equal(accepted(chord, { ...state, epoch: '34', selectionEpoch: '34' }), false);
+  assert.equal(accepted(chord, { ...state, phase: 'streaming' }), false);
+});
 
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ElevSafe 테스트 '));
@@ -75,7 +90,7 @@ test('initial and same-profile approval requires the correct session and current
   assert.equal(preparation(null, scenario, state), 'start');
   assert.equal(preparation(backend, scenario, state), 'approve');
   for (const missing of [{ ready: false }, { closed: false }, { radarConnected: false },
-    { inhibit: 10 }, { replay: 9 }]) {
+    { inhibit: 10 }, { replay: 9 }, { done: true }, { deviceLost: true }]) {
     assert.equal(preparation({ ...backend, ...missing }, scenario, state), 'wait');
   }
   assert.equal(preparation(backend, scenario, { ...state, phase: 'cutting' }), 'wait');
@@ -204,4 +219,35 @@ test('lease replacement fails closed on persistent, expired or unrelated errors'
     throw locked;
   }, 'win32'), locked);
   assert.equal(attempts, 1);
+});
+
+test('only a newer explicit GUI selection or replay can explain readiness loss', () => {
+  const { explicitTransition } = require('./scenario-runner');
+  const selected = { selected: 'r05/a.pcr', epoch: '11', selectionEpoch: '11', phase: 'waiting' };
+  assert.ok(explicitTransition('10', selected));
+  assert.ok(explicitTransition('10', { ...selected, phase: 'cutting' }));
+  for (const other of [
+    { selectionEpoch: '10' }, { selectionEpoch: undefined }, { selected: '' },
+    { epoch: '10', selectionEpoch: '10' }, { epoch: '9', selectionEpoch: '9' },
+    { phase: 'completed' }, { phase: 'streaming' },
+  ]) assert.equal(explicitTransition('10', { ...selected, ...other }), false);
+});
+
+test('dropped local HTTP socket recovers GET without repeating ambiguous approval', async t => {
+  const http = require('node:http');
+  let reads = 0;
+  let approvals = 0;
+  const server = http.createServer((req, res) => {
+    if (req.method === 'POST') ++approvals;
+    if (req.method === 'POST' || ++reads === 1) req.socket.destroy();
+    else res.end('waiting');
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const send = (route, method) => requestWithRetry(route, method, signal =>
+    fetch('http://127.0.0.1:' + server.address().port + '/' + route, { signal, method }), () => {});
+  assert.equal(await (await send('state', 'GET')).text(), 'waiting');
+  assert.equal(reads, 2);
+  await assert.rejects(send('approve/17', 'POST'));
+  assert.equal(approvals, 1);
 });

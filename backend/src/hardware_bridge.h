@@ -16,8 +16,13 @@ class HardwareBridge
     using Ticket = std::uint64_t;
     enum class InhibitState { Idle, Pending, Confirmed, Unconfirmed };
     void requestInhibit(bool renewConfirmation = false);
+    struct StageCheckpoint { Id boot{}, session{}, inhibit{}; State endpoint{State::Unknown}; };
+    void resumeStage(const std::optional<StageCheckpoint>& transferred);
+    bool stageStartPressed(std::uint64_t epoch, State endpoint);
+    void requestStageHandoff();
+    void waitForLocalStageRecovery();
     void disarmInitialSync();
-    bool prepareReplayDeclaration();
+    bool prepareReplayDeclaration(bool allowVirtualOpen = false);
     bool takeReplayDeclaration();
     enum class FeedbackMode { Legacy, Virtual, TimedVirtual, TimedSerial, ExhibitVirtual, ExhibitSerial };
     struct Authorization {
@@ -40,7 +45,7 @@ class HardwareBridge
         std::uint64_t failedGeneration{};
     };
     explicit HardwareBridge(std::unique_ptr<Transport>, bool feedback = false);
-    HardwareBridge(std::unique_ptr<Transport>, FeedbackMode, bool initialSync = false, bool virtualReplay = false, bool measuredFollow = false);
+    HardwareBridge(std::unique_ptr<Transport>, FeedbackMode, bool initialSync = false, bool virtualReplay = false, bool measuredFollow = false, bool serialStage = false);
     std::optional<Ticket> submitFeedback(Command, Source, std::optional<Ticket> replace = {});
     std::optional<Ticket> submitFeedback(Command, Source, std::optional<Ticket>, Authorization);
     bool timedFeedback() const;
@@ -77,8 +82,16 @@ class HardwareBridge
     const bool feedbackEnabled_;
     const bool virtualReplay_;
     const bool measuredFollow_;
-    enum class ReplayDeclaration { None, Waiting, Confirmed };
+    const bool serialStage_;
+    std::optional<StageCheckpoint> checkpoint_;
+    std::optional<Message> stageControl_;
+    Id handoffFrom_{}, nextArm_{}, armId_{};
+    std::uint64_t armEpoch_{};
+    State armEndpoint_{State::Unknown};
+    bool pressed_{}, resumeIssued_{};
+    enum class ReplayDeclaration { None, Waiting, LocalOnly, Confirmed };
     bool initialSync_;
+    bool replayOpen_{};
     ReplayDeclaration replayDeclaration_{};
     Feedback feedback_;
     std::optional<Request> safetyHold_;
