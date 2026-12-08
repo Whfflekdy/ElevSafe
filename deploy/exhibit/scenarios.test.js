@@ -9,7 +9,7 @@ const crypto = require('node:crypto');
 const net = require('node:net');
 const { setTimeout: delay } = require('node:timers/promises');
 const { scenarios } = require('./scenarios');
-const { requestWithRetry, preparation, stopBackend, portReleased } = require('./scenario-runner');
+const { requestWithRetry, replaceFollowLease, preparation, stopBackend, portReleased } = require('./scenario-runner');
 
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ElevSafe 테스트 '));
@@ -163,4 +163,45 @@ test('700 ms deadline aborts a renewal during backoff without another send', asy
     throw winsockFault('connect');
   }, () => {}), error => error.name === 'AbortError' || error.name === 'TimeoutError');
   assert.equal(calls, 1);
+});
+
+test('Windows lease replacement retries a temporary EPERM without removing the old approval', async t => {
+  const { root } = await fixture(t);
+  const file = path.join(root, 'approval');
+  const pending = file + '.new';
+  await fs.writeFile(file, 'old');
+  await fs.writeFile(pending, 'new');
+  let attempts = 0;
+  await replaceFollowLease(pending, file, Date.now() + 1500, async (from, to) => {
+    assert.equal(await fs.readFile(to, 'utf8'), 'old');
+    if (++attempts < 3) throw Object.assign(new Error('locked'), { code: 'EPERM' });
+    await fs.rename(from, to);
+  }, 'win32');
+  assert.equal(attempts, 3);
+  assert.equal(await fs.readFile(file, 'utf8'), 'new');
+  await assert.rejects(fs.stat(pending), { code: 'ENOENT' });
+});
+
+test('lease replacement fails closed on persistent, expired or unrelated errors', async () => {
+  const locked = Object.assign(new Error('locked'), { code: 'EPERM' });
+  for (const [platform, error, expected] of [
+    ['win32', locked, 4],
+    ['linux', locked, 1],
+    ['win32', Object.assign(new Error('missing'), { code: 'ENOENT' }), 1]
+  ]) {
+    let attempts = 0;
+    await assert.rejects(replaceFollowLease('staged', 'published', Date.now() + 1500,
+      async () => { ++attempts; throw error; }, platform), error);
+    assert.equal(attempts, expected);
+  }
+  await assert.rejects(replaceFollowLease('staged', 'published', Date.now(),
+    async () => assert.fail('cannot publish an expired lease'), 'win32'), /expired/);
+  const deadline = Date.now() + 1500;
+  let attempts = 0;
+  await assert.rejects(replaceFollowLease('staged', 'published', deadline, async () => {
+    ++attempts;
+    await delay(1500);
+    throw locked;
+  }, 'win32'), locked);
+  assert.equal(attempts, 1);
 });
