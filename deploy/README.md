@@ -13,11 +13,33 @@ Radar Emulator / 센서 → A Parser → B SignalPipeline → C TrackingEngine
 HTTP는 로그인 없이 접속하며 HTTPS는 nginx Basic 인증을 요구한다. 제어를 켜면 같은 `/radar` 연결에서 가상 문 명령을 접수한다.
 화면의 명령 송신 표시가 실제 명령 접수·실행·ACK를 의미하지 않는다.
 
+## v8 배포 및 복구
+
+v8은 Exhibit 스냅샷에 선택 문자열 `measured_door_state`를 추가합니다. Bridge와 Relay는 v7 및
+v8을 모두 검사하며 정상 스냅샷의 JSON 원문을 그대로 중계합니다. 상태 값과 신선도 계약은
+[Backend WebSocket 문서](../backend/README.md)를 참고하세요.
+
+1. 기존 Compose 프로젝트와 HTTPS 오버레이, `.env`, secret 파일 및 nginx 설정을 그대로 사용합니다.
+   배포 전 `docker compose images relay`로 현재 이미지 ID를 기록하고 복구용 태그를 보관합니다.
+   `docker compose exec -T relay sha256sum /app/transport.js`로 실행 중인 검증부를 확인합니다.
+   `docker image tag <기록한-image-ID> elevsafe-relay:rollback-v7`로 이전 이미지를 보존합니다.
+2. 같은 Compose 파일 조합에서 `docker compose build relay`로 빌드한 뒤,
+   승인된 작업 시간에 `docker compose up -d --no-deps relay`로 교체합니다. 기존 WebSocket은
+   재접속이 필요할 수 있습니다. `/ingest`, `/radar`, `/control-link`를 확인하고, Relay 교체 뒤
+   nginx가 이전 주소를 쓰는 경우 운영 방식에 따라 설정을 검사하고 reload합니다.
+3. 노트북 Bridge도 호환본으로 갱신합니다. 기존 v7 Backend로 데이터와 인증 제어를 먼저 확인한
+   뒤 v8 Backend를 적용하고, D의 두 줄 표시는 별도로 반영합니다.
+4. 복구 시 Backend를 v7로 되돌립니다. Relay 복구가 필요하면 보관한 이미지를 동일한 서비스와
+   설정으로 다시 기동하고 WebSocket 재연결을 확인합니다. 복구용 Compose 오버레이는
+   `services.relay.image`를 `elevsafe-relay:rollback-v7`로 지정합니다. 기존 파일 조합 뒤에
+   오버레이를 추가하고 `docker compose ... up -d --no-deps --no-build --pull never relay`로
+   실행합니다. 키와 토큰은 출력하지 않습니다.
+
 ## 구성과 실행
 
 - `bridge/bridge.js`: 로컬 WebSocket을 구독하고 원격에 현재 Snapshot만 전달한다.
 - `relay/relay.js`: 한 ingest의 Snapshot을 여러 viewer에게 전달한다.
-- `relay/transport.js`: 크기·버퍼 제한, v7 입력 검사와 종료 보조 코드. Bridge도 이 파일을 사용하므로 `deploy/` 구조를 함께 유지한다.
+- `relay/transport.js`: 크기·버퍼 제한, v7/v8 입력 검사와 종료 보조 코드. Bridge도 이 파일을 사용하므로 `deploy/` 구조를 함께 유지한다.
 - `bridge/fake_backend.js`: 100ms 간격의 합성 입력. 실제 B/C 판단이 아니다.
 - `web/`: 최신 Frontend 빌드와 nginx WebSocket proxy.
 - `tests/transport.test.js`: 로컬 자동 회귀 시험.
@@ -155,7 +177,7 @@ LOCAL_URL/REMOTE_URL은 ws 또는 wss URL이어야 하며 URL 사용자명·비�
   Radar 새 세션이 timestamp_us=0으로 돌아와도 전달하며 세션 간 연속성을 가정하지 않는다.
 - 잘못된 JSON·필드·binary 메시지는 전달하지 않고 캐시 시각도 갱신하지 않는다.
   WebSocket 크기 초과는 해당 연결을 종료한다. 메시지 원문과 키는 로그에 출력하지 않는다.
-- JSON v7 필드를 검사하되 전달 문자열은 재직렬화하지 않는다. UNKNOWN, null, 원본 숫자 문자열을 유지한다.
+- JSON v7/v8 필드를 검사하되 전달 문자열은 재직렬화하지 않는다. UNKNOWN, null, 원본 숫자 문자열을 유지한다.
 - 버퍼 상한을 넘는 remote/viewer는 종료해 적체된 오래된 Snapshot을 버린다.
   Bridge는 원격 복구 후 다음 로컬 Snapshot부터 전달하며 과거 데이터를 재전송하지 않는다.
   원격 장애 중에도 로컬 구독은 계속하고 데이터만 버린다.
@@ -297,7 +319,7 @@ Relay에는 공개 포트가 없다. nginx는 `/radar`에서 브라우저 Author
 
 A는 명령 적용 직전에 세션과 최초 발급 TTL을 확인한다. 기본 TTL은 2초이며 Relay·Bridge·A의 `CONTROL_TTL_MS`를 맞춘다. 원격 → 현장 수동 → C 안전 → A 정상 운행 순서를 유지한다. 원격 HOLD 소유자가 끊어지면 문은 HOLD를 유지하고 현장 제어권이 복구된다. 소유권을 넘겨받은 뒤 이전 연결이 끊겨도 현재 소유권은 유지된다.
 
-D는 송신 직후 최근 명령을 표시한다. 접수·실제 적용·만료는 Relay의 `[control]` 진단에서 요청 ID와 결과로 구분하고, 실제 문 상태는 기존 Snapshot에서 확인한다. `/radar`에는 JSON v7 Snapshot만 전송한다. 공용 계정으로는 개인을 식별할 수 없으며 브라우저 Basic 인증 캐시는 별도 React 로그아웃을 제공하지 않는다.
+D는 송신 직후 최근 명령을 표시한다. 접수·실제 적용·만료는 Relay의 `[control]` 진단에서 요청 ID와 결과로 구분하고, 실제 문 상태는 기존 Snapshot에서 확인한다. `/radar`의 데이터 메시지는 JSON v7/v8 Snapshot이다. 공용 계정으로는 개인을 식별할 수 없으며 브라우저 Basic 인증 캐시는 별도 React 로그아웃을 제공하지 않는다.
 
 ### 계정 변경과 연결 폐기
 

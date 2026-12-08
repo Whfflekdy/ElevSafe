@@ -20,7 +20,8 @@ namespace elevsafe
 
     std::string trackingSnapshot(std::int64_t timestampUs, const std::vector<TrackOutput>& tracks,
         std::chrono::system_clock::time_point publishedAt, std::string_view doorState,
-        std::optional<std::string_view> doorCommand, bool includeLost = false);
+        std::optional<std::string_view> doorCommand, bool includeLost = false,
+        std::optional<sp::DoorState> measuredDoorState = std::nullopt);
 
     // One instance per Radar TCP session. Feed EVERY B result, including empty frames.
     class TrackingDemo
