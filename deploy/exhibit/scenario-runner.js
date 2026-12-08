@@ -29,7 +29,10 @@ function monitor(exe, args, options) {
       if (line.startsWith('[model] STATUS ')) {
         state.closed = /\bstate=CLOSED active=0\b/.test(line) && /\bstop=0 fault=0\b/.test(line);
       }
-      if (line.startsWith('[model] disconnected')) state.ready = state.closed = false;
+      if (line.startsWith('[model] disconnected')) {
+        state.ready = state.closed = false;
+        if (state.used) state.deviceLost = true;
+      }
       if (/^Connected to 127\.0\.0\.1:29172\b/.test(line)) state.radarConnected = true;
       if (/^\[radar\] session=\d+ end /.test(line)) state.radarConnected = false;
       if (line === '[exhibit-launcher] shutdown requested') state.shutdown = state.lines;
@@ -227,6 +230,7 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
     while (!stopping) {
       if (emulator.done) throw Error('Emulator exited.');
       if (backend?.done) throw Error('Backend exited. Playback approval has been withdrawn.');
+      if (backend?.deviceLost) throw Error('Exhibit device disconnected during playback.');
       const state = await readSelection();
       if (epoch !== state.epoch) {
         await clearFollowLease();
@@ -291,7 +295,13 @@ async function main(root, { virtual = false, virtualReplay = virtual, measuredDo
             await clearFollowLease();
             console.log("Playback completed for " + scenario.id + ".");
           }
-          if (!backend.ready) throw Error('Hardware readiness was lost during playback.');
+          if (!backend.ready) {
+            await clearFollowLease();
+            const latest = await readSelection();
+            if (!backend.deviceLost && latest.selected && latest.selectionEpoch === latest.epoch &&
+                BigInt(latest.epoch) > BigInt(epoch) && ['waiting', 'cutting'].includes(latest.phase)) continue;
+            throw Error('Hardware readiness was lost during playback.');
+          }
           const issued = Date.now();
           if (!(await request('renew/' + epoch, 'POST')).ok) {
             await clearFollowLease();
