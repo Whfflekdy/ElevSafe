@@ -30,7 +30,7 @@ namespace elevsafe::model
         {
             pause();
             waitForClosed_ = true;
-            std::osyncstream(std::cerr) << "[measured-follow] automatic CLOSE estimated; waiting for measured CLOSED\n";
+            std::osyncstream(std::cerr) << "[measured-follow] system CLOSED; waiting for measured CLOSED\n";
         }
 
         void revoke()

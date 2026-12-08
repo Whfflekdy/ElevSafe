@@ -2131,18 +2131,43 @@ void measuredFollowVirtual()
     ExhibitDoorCycle cycle;
     const auto now = Door::Clock::now();
     cycle.remoteApplied(Door::Command::Hold);
-    check(cycle.blocksMeasuredFollow(), "remote HOLD survives owner release");
+    check(cycle.blocksMeasuredFollow(Door::Command::Open) && cycle.blocksMeasuredFollow(Door::Command::Close),
+          "remote HOLD survives owner release for both directions");
     cycle.remoteApplied(Door::Command::Open);
     check(!cycle.closeDue(now, true, true, false) &&
           !cycle.closeDue(now + Door::openHoldDuration + seconds(1), true, true, false),
           "measured mode disables normal dwell");
     cycle.observeSafety(true, false);
     cycle.observeSafety(false, false);
-    check(cycle.safetyHold() && cycle.blocksMeasuredFollow() &&
+    check(cycle.safetyHold() && !cycle.blocksMeasuredFollow(Door::Command::Open) &&
+          cycle.blocksMeasuredFollow(Door::Command::Close) &&
           !cycle.closeDue(now, true, true, false), "C NONE cannot clear safety HOLD");
+    follow.pause();
+    for (int i = 1; i <= 3; ++i)
+    {
+        follow.observe(Follow::RadarState::OPEN);
+        check((follow.target(Door::State::Closed) == Door::Command::Open) == (i == 3),
+              "safety HOLD permits opening only after three B OPEN frames");
+    }
+    cycle.backendApplied(Door::Command::Hold);
+    check(cycle.blocksMeasuredFollow(Door::Command::Open), "manual HOLD still prevents measured OPEN");
+    cycle.backendApplied(Door::Command::Open);
     cycle.observeSafety(false, true);
-    check(cycle.closeDue(now, true, true, false) && cycle.blocksMeasuredFollow(),
+    check(cycle.closeDue(now, true, true, false) && cycle.blocksMeasuredFollow(Door::Command::Open),
           "C CLOSE stays active with measured policy enabled");
+    check(!cycle.finishSafetyCloseAtEndpoint(Door::State::Open, true) &&
+          !cycle.finishSafetyCloseAtEndpoint(Door::State::Closed, false),
+          "an open model or an outstanding ticket cannot satisfy C CLOSE");
+    check(cycle.finishSafetyCloseAtEndpoint(Door::State::Closed, true) &&
+          !cycle.finishSafetyCloseAtEndpoint(Door::State::Closed, true) &&
+          !cycle.blocksMeasuredFollow(Door::Command::Open), "confirmed CLOSED consumes safety CLOSE once");
+    follow.systemClosed();
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(!follow.target(Door::State::Closed), "old OPEN cannot reopen after a satisfied safety CLOSE");
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::CLOSED);
+    check(!follow.target(Door::State::Closed), "observed CLOSED rearms without motion");
+    for (int i = 0; i < 3; ++i) follow.observe(Follow::RadarState::OPEN);
+    check(follow.target(Door::State::Closed) == Door::Command::Open, "a new OPEN can follow");
 }
 
 int main()

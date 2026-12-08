@@ -951,6 +951,7 @@ int main(int argc, char** argv)
             std::uint64_t stageEpoch{};
             std::optional<model::HardwareBridge::Ticket> stageTicket;
             bool stageAligned = false, startPressed = false;
+            bool publishedStage = false;
             bool syncDeviceReady = false;
             const auto dashboardState = [&] { return virtualDoor.dashboardState(); };
             const auto serviceDoor = [&](Door::Time now)
@@ -1102,6 +1103,14 @@ int main(int argc, char** argv)
                                 << (state == Door::State::Open ? "OPEN" : "CLOSED") << '\n';
                         }
                     }
+                    if (measuredFollowEnabled && !initialSync.pending() && !consumed && localAllowed &&
+                        doorArbitration.closeObservationReady(now) &&
+                        exhibitCycle.finishSafetyCloseAtEndpoint(feedbackDoor->state(), !feedbackDoor->ticket()))
+                    {
+                        measuredFollow.systemClosed();
+                        consumed = true;
+                        std::osyncstream(std::cerr) << "[measured-follow] C CLOSE already at confirmed CLOSED; no command issued\n";
+                    }
                     if (exhibitDemo && !initialSync.pending() && !consumed &&
                         exhibitCycle.closeDue(now, fresh && virtualDoor.state() == Door::State::Open,
                             doorArbitration.closeObservationReady(now), !measuredFollowEnabled) &&
@@ -1118,25 +1127,32 @@ int main(int argc, char** argv)
                             followReplay, lastFollowEpoch, now, *lastRadarObservationAt,
                             feedbackDoor->deviceEpoch() == followDeviceEpoch);
                         std::string_view blocked;
-                        if (exhibitCycle.safetyHold()) blocked = "safety HOLD";
-                        else if (!approval) blocked = "replay authority unavailable";
+                        if (!approval) blocked = "replay authority unavailable";
                         else if (!approval->valid()) blocked = Door::Clock::now() >= *lastRadarObservationAt + std::chrono::seconds(1)
                             ? "radar observation stale" : "command deadline elapsed";
-                        else if (consumed || !localAllowed || exhibitCycle.blocksMeasuredFollow() ||
+                        else if (consumed || !localAllowed || exhibitCycle.blocksMeasuredFollow(Door::Command::Open) ||
                             feedbackDoor->busyForMeasuredFollow()) blocked = "control or motion active";
                         else if (initialSync.phase() != Phase::Complete &&
                             !(followManual && initialSync.phase() == Phase::Cancelled)) blocked = "initial synchronization";
-                        else if (!doorArbitration.closeObservationReady(now) ||
-                            feedbackDoor->state() == Door::State::Unknown) blocked = "observation or device not ready";
+                        else if (feedbackDoor->state() == Door::State::Unknown) blocked = "device position unknown";
+                        std::optional<Door::Command> goal;
+                        if (blocked.empty())
+                        {
+                            goal = measuredFollow.target(feedbackDoor->state());
+                            if (goal == Door::Command::Close && exhibitCycle.blocksMeasuredFollow(*goal))
+                                blocked = "safety HOLD blocks measured CLOSE";
+                            else if (goal == Door::Command::Close && !doorArbitration.closeObservationReady(now))
+                                blocked = "close observation not ready";
+                        }
                         if (blocked != followBlocked)
                         {
                             std::osyncstream(std::cerr) << "[measured-follow] "
                                 << (blocked.empty() ? "ready" : blocked) << " session=" << session << '\n';
                             followBlocked = blocked;
                         }
-                        if (!blocked.empty()) measuredFollow.pause();
-                        else if (const auto goal = measuredFollow.target(feedbackDoor->state());
-                            goal && feedbackDoor->applyMeasuredFollow(*goal, *approval))
+                        // A direction veto keeps valid observations while the safety HOLD remains active.
+                        if (!blocked.empty() && !goal) measuredFollow.pause();
+                        if (blocked.empty() && goal && feedbackDoor->applyMeasuredFollow(*goal, *approval))
                         {
                             std::osyncstream(std::cerr) << "[measured-follow] submitted command=" << Door::name(*goal)
                                 << " ticket=" << *feedbackDoor->ticket() << '\n';
@@ -1174,6 +1190,19 @@ int main(int argc, char** argv)
                         throw std::runtime_error("Serial preplay requires Exhibit 0x000204 with CanStageStart");
                     if (serialPreplay) device->resumeStage(session == 1 ? transferred : std::nullopt);
                     const auto position = feedbackDoor->state();
+                    // A selected PCR has no passenger or measured-door observations before frame zero.
+                    // Publish only to the dashboard. Radar freshness and motion authority stay unset.
+                    if (!publishedStage || lastPublishedState != dashboardState())
+                    {
+                        const auto state = Door::name(dashboardState());
+                        if (periodic)
+                            periodic->observe(0, {}, state, std::nullopt, elevsafe::sp::DoorState::UNKNOWN);
+                        else if (!websocket->publishSnapshot(elevsafe::trackingSnapshot(0, {},
+                            std::chrono::system_clock::now(), state, std::nullopt, includeLost, elevsafe::sp::DoorState::UNKNOWN)))
+                            throw std::runtime_error("preplay dashboard publish failed");
+                        lastPublishedState = dashboardState();
+                        publishedStage = true;
+                    }
                     if (serialPreplay && stageAligned && (position != (endpoint == "OPEN" ? Door::State::Open : Door::State::Closed) ||
                         websocket->remoteDoorHasPriority()))
                         throw std::runtime_error("Stage endpoint or control ownership changed before playback");
